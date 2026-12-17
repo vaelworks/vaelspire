@@ -187,11 +187,12 @@ async function verifyVmHttps(vm: HostingTestVm): Promise<void> {
       break;
     }
   }
-  const pkHeaders: Record<string, string> = { Origin: vsBase };
-  if (csrf) {
-    pkHeaders.Cookie = `neotales.csrf=${csrf}`;
-    pkHeaders["X-CSRF-Token"] = csrf;
-  }
+  const csrfToken = csrf || "deploy-verify-csrf-token";
+  const pkHeaders: Record<string, string> = {
+    Origin: vsBase,
+    Cookie: `neotales.csrf=${csrfToken}`,
+    "X-CSRF-Token": csrfToken,
+  };
   const pkBeginResp = await fetch(`${vsBase}/passkey/register/begin`, {
     method: "POST",
     headers: pkHeaders,
@@ -250,7 +251,8 @@ async function main(): Promise<void> {
     throw new Error("No active SSH agent socket found (checked SSH_AUTH_SOCK, $XDG_RUNTIME_DIR/gcr/ssh, ssh-agent.socket, keyring/ssh)");
   }
 
-  const localTarPath = `/tmp/vaelspire-deploy-${Date.now()}.tar.gz`;
+  const localTmpDir = envGet("TMPDIR")?.trim() || "/tmp";
+  const localTarPath = join(localTmpDir, `vaelspire-deploy-${Date.now()}.tar.gz`);
   try {
     if (!opts.verifyOnly) {
       if (opts.build) {
