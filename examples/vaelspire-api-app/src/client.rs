@@ -129,6 +129,7 @@ impl VaelspireClient {
         origin: impl Into<String>,
         service_api_key: Option<String>,
     ) -> Self {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let pref = auth_prefix.into();
         let trimmed = pref.trim().trim_matches('/');
         let norm_prefix = if trimmed.is_empty() {

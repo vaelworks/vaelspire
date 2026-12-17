@@ -5,3 +5,6 @@ target/release/*
 !target/release/vaelspire
 !target/release/vaelspire-api-app
 ui/node_modules
+ui/.svelte-kit
+ui/e2e/node_modules
+ui/e2e/test-results

@@ -15,6 +15,7 @@ use crate::agent_oauth::{AgentSigningKey, AuthCodeBinding, CachedCimdClient};
 use crate::config::{VaelspireBootstrapConfig, normalize_prefix};
 use crate::metrics::Metrics;
 use crate::saml::{SamlSigningKey, derive_saml_key_for_alg};
+use crate::saml_x509::{ParsedX509Cert, derive_default_x509_cert_for_key};
 use crate::security::AnomalyDetector;
 
 /// Installs the `aws-lc-rs` rustls crypto provider (including hybrid PQ `X25519MLKEM768` TLS key
@@ -25,9 +26,11 @@ pub fn install_default_tls_provider() {
 
 pub(crate) const MAX_PENDING_SSO_STATES: usize = 10_000;
 pub(crate) const MAX_OIDC_DISCOVERY_CACHE: usize = 256;
+pub(crate) const MAX_PAR_REQUESTS: usize = 10_000;
 pub(crate) const MAX_SAML_REPLAY_IDS: usize = 10_000;
 pub(crate) const MAX_REPLAY_JTIS: usize = 50_000;
 pub(crate) const OIDC_DISCOVERY_TTL: Duration = Duration::from_secs(300);
+pub(crate) const PAR_TTL: Duration = Duration::from_secs(90);
 
 /// Ephemeral PKCE/state record stored in memory while an upstream OIDC SSO login is in flight.
 #[derive(Debug, Clone)]
@@ -48,9 +51,49 @@ pub struct PendingSsoState {
     pub userinfo_endpoint: String,
     /// Optional upstream `jwks_uri` discovered during `/start` for `id_token` signature checks.
     pub jwks_uri: Option<String>,
+    /// Upstream SSO protocol (`"oidc"` or `"azure_ad"`).
+    pub protocol: String,
+    /// Optional Entra tenant IDs permitted for multi-tenant logins.
+    pub allowed_tenant_ids: Vec<String>,
     /// Creation instant for deterministic oldest-entry eviction under flood.
     pub created_at: Instant,
     /// Expiration instant.
+    pub expires_at: Instant,
+}
+
+/// Ephemeral inbound SAML 2.0 `AuthnRequest` tracking state stored while SP-initiated login is in flight.
+#[derive(Debug, Clone)]
+pub struct PendingSamlSpState {
+    /// Owning tenant identifier bound when `/auth/sso/{id}/start` ran.
+    pub tenant_id: Id,
+    /// Target `vs_org_idp` ID.
+    pub idp_id: Id,
+    /// Bound `RelayState` value expected on callback when provided.
+    pub relay_state: String,
+    /// Expected upstream `IdP` `entityID`.
+    pub entity_id: String,
+    /// Exact SP Assertion Consumer Service URL sent in `AuthnRequest`.
+    pub acs_url: String,
+    /// Creation instant for oldest-entry eviction.
+    pub created_at: Instant,
+    /// Expiration instant.
+    pub expires_at: Instant,
+}
+
+/// Pending RFC 9126 Pushed Authorization Request stored briefly in memory until single-use consumption.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingParRequest {
+    pub tenant_id: Id,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub scope: String,
+    pub state: Option<String>,
+    pub nonce: Option<String>,
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
+    pub resource: Option<String>,
+    pub dpop_jkt: Option<String>,
+    pub created_at: Instant,
     pub expires_at: Instant,
 }
 
@@ -85,14 +128,20 @@ pub struct VaelspireState {
     pub(crate) outpost_client: reqwest::Client,
     /// Deterministic SAML 2.0 signing key (`ECDSA P-384` default, configurable `Ed25519`).
     pub saml_signing_key: SamlSigningKey,
+    /// Default self-signed X.509 certificate wrapping `saml_signing_key`.
+    pub saml_default_cert: ParsedX509Cert,
     /// Deterministic agent & MCP JWT signing key published in `/.well-known/jwks.json`.
     pub(crate) agent_signing_key: AgentSigningKey,
     /// In-memory GCRA store for HTTP rate limiting (isolated per application instance).
     pub rate_limit_store: Arc<InMemoryRateLimitStore>,
     /// Bounded in-flight upstream OIDC SSO PKCE state map.
     pub sso_pending: Arc<Mutex<HashMap<String, PendingSsoState>>>,
+    /// Bounded in-flight inbound SAML 2.0 `AuthnRequest` state map.
+    pub saml_sp_pending: Arc<Mutex<HashMap<String, PendingSamlSpState>>>,
     /// Bounded short-TTL upstream OIDC discovery cache.
     pub(crate) oidc_discovery_cache: Arc<Mutex<HashMap<String, CachedOidcDiscovery>>>,
+    /// Bounded RFC 9126 Pushed Authorization Request cache.
+    pub(crate) par_requests: Arc<Mutex<HashMap<String, PendingParRequest>>>,
     /// Bounded SAML assertion ID replay cache.
     pub(crate) saml_replay_ids: Arc<Mutex<HashMap<String, Instant>>>,
     /// Bounded revoked agent JWT `jti` cache (`POST /oauth2/revoke`).
@@ -144,6 +193,8 @@ impl VaelspireState {
         let metrics = Arc::new(Metrics::new());
         let anomaly = Arc::new(AnomalyDetector::default());
         let saml_signing_key = derive_saml_key_for_alg(&config.digest_key, config.saml_signing_alg);
+        let saml_default_cert =
+            derive_default_x509_cert_for_key(&config.issuer_url, &saml_signing_key)?;
         let agent_signing_key =
             AgentSigningKey::derive(&config.digest_key, config.oidc_signing_alg);
         let http_client = ResilientHttpClient::new(config.http_retry.clone())
@@ -169,10 +220,13 @@ impl VaelspireState {
             http_client,
             outpost_client,
             saml_signing_key,
+            saml_default_cert,
             agent_signing_key,
             rate_limit_store: Arc::new(InMemoryRateLimitStore::new()),
             sso_pending: Arc::new(Mutex::new(HashMap::new())),
+            saml_sp_pending: Arc::new(Mutex::new(HashMap::new())),
             oidc_discovery_cache: Arc::new(Mutex::new(HashMap::new())),
+            par_requests: Arc::new(Mutex::new(HashMap::new())),
             saml_replay_ids: Arc::new(Mutex::new(HashMap::new())),
             revoked_agent_jtis: Arc::new(Mutex::new(HashMap::new())),
             dpop_replay_jtis: Arc::new(Mutex::new(HashMap::new())),
@@ -202,6 +256,76 @@ impl VaelspireState {
         guard.insert(state_key, entry);
         if guard.capacity() > MAX_PENDING_SSO_STATES * 2 && guard.len() < MAX_PENDING_SSO_STATES {
             guard.shrink_to(MAX_PENDING_SSO_STATES);
+        }
+    }
+
+    /// Inserts an in-flight inbound SAML `AuthnRequest` entry, pruning expired entries and evicting oldest when full.
+    pub(crate) fn insert_saml_sp_pending(&self, req_id: String, entry: PendingSamlSpState) {
+        let now = entry.created_at;
+        let Ok(mut guard) = self.saml_sp_pending.lock() else {
+            return;
+        };
+        guard.retain(|_, v| v.expires_at > now);
+        if guard.len() >= MAX_PENDING_SSO_STATES
+            && let Some(oldest_k) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_k);
+        }
+        guard.insert(req_id, entry);
+        if guard.capacity() > MAX_PENDING_SSO_STATES * 2 && guard.len() < MAX_PENDING_SSO_STATES {
+            guard.shrink_to(MAX_PENDING_SSO_STATES);
+        }
+    }
+
+    /// Inserts an RFC 9126 PAR request entry, pruning expired entries and evicting oldest when full.
+    pub(crate) fn insert_par_request(&self, request_uri: String, entry: PendingParRequest) {
+        let now = entry.created_at;
+        let Ok(mut guard) = self.par_requests.lock() else {
+            return;
+        };
+        guard.retain(|_, v| v.expires_at > now);
+        if guard.len() >= MAX_PAR_REQUESTS
+            && let Some(oldest_k) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_k);
+        }
+        guard.insert(request_uri, entry);
+        if guard.capacity() > MAX_PAR_REQUESTS * 2 && guard.len() < MAX_PAR_REQUESTS {
+            guard.shrink_to(MAX_PAR_REQUESTS);
+        }
+    }
+
+    /// Atomically consumes a single-use RFC 9126 PAR request if present and unexpired.
+    pub(crate) fn take_par_request(&self, request_uri: &str) -> Option<PendingParRequest> {
+        let now = Instant::now();
+        let mut guard = self.par_requests.lock().ok()?;
+        let entry = guard.remove(request_uri)?;
+        (entry.expires_at > now).then_some(entry)
+    }
+
+    /// Atomically removes and returns a non-expired [`PendingSamlSpState`] entry matching `(req_id, tenant_id, idp_id)`.
+    pub(crate) fn take_saml_sp_pending(
+        &self,
+        req_id: &str,
+        tenant_id: Id,
+        idp_id: Id,
+    ) -> Option<PendingSamlSpState> {
+        let now = Instant::now();
+        let Ok(mut guard) = self.saml_sp_pending.lock() else {
+            return None;
+        };
+        guard.retain(|_, v| v.expires_at > now);
+        let entry = guard.remove(req_id)?;
+        if entry.tenant_id == tenant_id && entry.idp_id == idp_id && entry.expires_at > now {
+            Some(entry)
+        } else {
+            None
         }
     }
 

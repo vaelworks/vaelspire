@@ -31,5 +31,6 @@ Dependencies MUST flow strictly downward:
 - **Disable `laravel-rust`'s `database` feature:** Always depend on `laravel-rust` with `default-features = false` (never enable `database` / SQLx). Use `neotales-dbapi` + `neotales-migration` + `vaelx-laravel-dbapi` instead.
 - **Conditional Migrations:** `vaelx-auth-migrations` MUST keep per-feature migration modules separate so applications only create tables for enabled auth features without checksum drift.
 - **Relocatable Routes:** All `vaelx-laravel-*` and `vaelspire*` route registrars MUST register relative paths so callers can mount them at root (`/`) or behind any `.prefix(...)` / middleware group.
-- **UI Continuity:** Preserve Vaelspire's Obsidian Forge palette (`#0c0a09`, `#dc2626`, `#ea580c`, `#f59e0b`), dragon-spire emblem, and SvelteKit console UX.
-- **Verification Gate:** Every change must pass `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+- **UI Continuity:** Use SvelteKit 3 + Vite 8 + TypeScript 6 (`~6.0.3`) + `shadcn-svelte` + `@lucide/svelte` + Theme System v2 (`obsidian-forge` default `#0c0a09`, `parchment-forge` light pair, zero cyan `HSL 165°–205°` / `OKLCH 172°–238°`), preserving the Obsidian Forge palette (`#0c0a09`, `#dc2626`, `#ea580c`, `#f59e0b`) and dragon-spire emblem.
+- **Repository:** Hosted at `github.com/vaelworks/vaelspire`.
+- **Verification Gate:** Every change must pass `vjs eng/check.ts` (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `pnpm --dir ui run check/lint/test/build`).

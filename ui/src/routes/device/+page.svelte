@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { base } from '$app/paths';
+	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import {
@@ -9,6 +9,12 @@
 		inspectDeviceCode,
 		type SessionInfo
 	} from '$lib/api';
+	import { Alert, AlertDescription } from '$lib/components/ui/alert/index.js';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import { Card, CardContent, CardDescription, CardHeader } from '$lib/components/ui/card/index.js';
+	import { Checkbox } from '$lib/components/ui/checkbox/index.js';
+	import { Input } from '$lib/components/ui/input/index.js';
+	import { Label } from '$lib/components/ui/label/index.js';
 
 	let session = $state<SessionInfo | null>(null);
 	let loading = $state(true);
@@ -78,105 +84,119 @@
 </script>
 
 <div class="mx-auto max-w-lg pt-6">
-	<div class="vs-card p-6 sm:p-8 space-y-6">
-		<div class="space-y-1.5">
-			<span class="inline-flex items-center rounded-full border border-[#d97706]/40 bg-[#d97706]/10 px-2.5 py-0.5 text-xs font-semibold text-[#fde68a]">
-				RFC 8628 Device &amp; CLI Agent Login
-			</span>
-			<h1 class="text-2xl font-bold text-[#fafaf9]">Authorize Agent Device Code</h1>
-			<p class="text-sm text-[#a8a29e]">
-				Confirm the code shown in your local CLI or AI agent session before issuing an audience-bound token.
-			</p>
-		</div>
+	<Card class="gap-6 p-6 sm:p-8">
+		<CardHeader class="space-y-1.5">
+			<h1 class="text-2xl font-bold text-foreground">Authorize Agent Device Code</h1>
+			<CardDescription>Confirm the code shown in your local CLI or agent session.</CardDescription>
+		</CardHeader>
 
-		{#if loading}
-			<div class="text-sm text-[#a8a29e]">Checking active session...</div>
-		{:else if !session}
-			<div class="rounded-lg border border-[#dc2626]/40 bg-[#dc2626]/10 p-4 space-y-3">
-				<p class="text-sm text-[#fca5a5]">Sign in first to authorize this CLI or agent session.</p>
-				<a
-					href="{base}/login?next={encodeURIComponent(page.url.pathname + page.url.search)}"
-					class="vs-btn-primary text-sm"
+		<CardContent>
+			{#if loading}
+				<div role="status" aria-busy="true" class="text-sm text-muted-foreground">
+					Checking active session...
+				</div>
+			{:else if !session}
+				<Alert variant="destructive">
+					<AlertDescription class="space-y-3">
+						<p>Sign in first to authorize this CLI or agent session.</p>
+						<Button
+							href={`${resolve('/login')}?next=${encodeURIComponent(page.url.pathname + page.url.search)}`}
+							size="sm"
+						>
+							Sign In to Continue
+						</Button>
+					</AlertDescription>
+				</Alert>
+			{:else}
+				<form
+					onsubmit={(e) => {
+						e.preventDefault();
+						lookupCode();
+					}}
+					class="flex gap-2"
 				>
-					Sign In to Continue
-				</a>
-			</div>
-		{:else}
-			<form
-				onsubmit={(e) => {
-					e.preventDefault();
-					lookupCode();
-				}}
-				class="flex gap-2"
-			>
-				<input
-					type="text"
-					bind:value={userCode}
-					placeholder="XXXX-XXXX"
-					class="vs-input font-mono uppercase tracking-widest flex-1"
-					required
-				/>
-				<button type="submit" disabled={busy} class="vs-btn-secondary">Look Up</button>
-			</form>
+					<Label for="device-user-code" class="sr-only">Device user code</Label>
+					<Input
+						id="device-user-code"
+						type="text"
+						bind:value={userCode}
+						placeholder="Device code (e.g. ABCD-EFGH)"
+						class="flex-1 font-mono tracking-wider uppercase"
+						required
+					/>
+					<Button type="submit" variant="outline" disabled={busy} class="shrink-0">Look Up</Button>
+				</form>
 
-			{#if error}
-				<div class="rounded-lg border border-[#dc2626]/40 bg-[#dc2626]/10 p-3 text-xs text-[#fca5a5]">
-					{error}
-				</div>
-			{/if}
-			{#if notice}
-				<div class="rounded-lg border border-[#10b981]/45 bg-[#10b981]/10 p-3 text-xs text-[#6ee7b7]">
-					{notice}
-				</div>
-			{/if}
+				{#if error}
+					<Alert variant="destructive">
+						<AlertDescription>{error}</AlertDescription>
+					</Alert>
+				{/if}
+				{#if notice}
+					<Alert variant="success" role="status">
+						<AlertDescription>{notice}</AlertDescription>
+					</Alert>
+				{/if}
 
-			{#if preview}
-				<div class="space-y-4">
-					<div class="rounded-lg border border-[#292524] bg-[#0c0a09] p-4 space-y-2 text-sm">
-						<div class="flex justify-between gap-4">
-							<span class="text-[#a8a29e]">Client</span>
-							<span class="font-mono font-semibold text-[#fde68a]">{preview.client_name}</span>
-						</div>
-						<div class="flex justify-between gap-4">
-							<span class="text-[#a8a29e]">Scopes</span>
-							<span class="font-mono text-xs text-[#e7e5e4]">{preview.scope}</span>
-						</div>
-						{#if preview.resource}
+				{#if preview}
+					<div class="space-y-4">
+						<div
+							class="space-y-2 rounded-lg border border-border bg-[var(--vael-bg-sunken)] p-4 text-sm"
+						>
 							<div class="flex justify-between gap-4">
-								<span class="text-[#a8a29e]">Target Resource</span>
-								<span class="font-mono text-xs text-[#fde68a] truncate">{preview.resource}</span>
+								<span class="text-muted-foreground">Client</span>
+								<span class="font-mono font-semibold text-[var(--vael-accent-text)]">
+									{preview.client_name}
+								</span>
+							</div>
+							<div class="flex justify-between gap-4">
+								<span class="text-muted-foreground">Scopes</span>
+								<span class="font-mono text-xs text-foreground">{preview.scope}</span>
+							</div>
+							{#if preview.resource}
+								<div class="flex justify-between gap-4">
+									<span class="text-muted-foreground">Target Resource</span>
+									<span class="min-w-0 truncate font-mono text-xs text-[var(--vael-accent-text)]">
+										{preview.resource}
+									</span>
+								</div>
+							{/if}
+							<div class="flex justify-between gap-4">
+								<span class="text-muted-foreground">Status</span>
+								<span class="font-mono text-xs text-secondary-foreground">{preview.status}</span>
+							</div>
+						</div>
+
+						{#if preview.status === 'pending'}
+							<div class="flex items-center gap-2">
+								<Checkbox id="device-session-scoped" bind:checked={sessionScoped} />
+								<Label for="device-session-scoped" class="cursor-pointer">
+									Issue revocable session-scoped agent grant
+								</Label>
+							</div>
+							{#if sessionScoped}
+								<div class="space-y-1.5">
+									<Label for="device-session-label">Workspace label (optional)</Label>
+									<Input
+										id="device-session-label"
+										type="text"
+										bind:value={sessionLabel}
+										placeholder="Optional workspace label"
+									/>
+								</div>
+							{/if}
+							<div class="flex items-center gap-3">
+								<Button disabled={busy} onclick={() => decide(true)} class="flex-1">
+									Approve Device
+								</Button>
+								<Button variant="outline" disabled={busy} onclick={() => decide(false)}>
+									Deny
+								</Button>
 							</div>
 						{/if}
-						<div class="flex justify-between gap-4">
-							<span class="text-[#a8a29e]">Status</span>
-							<span class="font-mono text-xs text-[#d6d3d1]">{preview.status}</span>
-						</div>
 					</div>
-
-					{#if preview.status === 'pending'}
-						<label class="flex items-center gap-2 text-xs text-[#d6d3d1]">
-							<input type="checkbox" bind:checked={sessionScoped} class="accent-[#dc2626]" />
-							Issue revocable session-scoped agent grant
-						</label>
-						{#if sessionScoped}
-							<input
-								type="text"
-								bind:value={sessionLabel}
-								placeholder="Optional workspace/session label (e.g. cursor-vaelspire)"
-								class="vs-input"
-							/>
-						{/if}
-						<div class="flex items-center gap-3">
-							<button type="button" disabled={busy} onclick={() => decide(true)} class="vs-btn-primary flex-1">
-								Approve Device
-							</button>
-							<button type="button" disabled={busy} onclick={() => decide(false)} class="vs-btn-secondary">
-								Deny
-							</button>
-						</div>
-					{/if}
-				</div>
+				{/if}
 			{/if}
-		{/if}
-	</div>
+		</CardContent>
+	</Card>
 </div>

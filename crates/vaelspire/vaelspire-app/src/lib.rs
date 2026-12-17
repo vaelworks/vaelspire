@@ -26,7 +26,7 @@ use tokio::sync::Semaphore;
 use url::Url;
 use vaelx_auth_core::Id;
 use vaelx_auth_core::privacy::{AuditIpMode, PiiLogMode};
-use vaelx_laravel_auth::{VaelAuth, VaelAuthExt as _, VaelUserModel};
+use vaelx_laravel_auth::{TokenKind, VaelAuth, VaelAuthConfig, VaelAuthExt as _, VaelUserModel};
 use vaelx_laravel_config::NeotalesConfigExt as _;
 use vaelx_laravel_dbapi::{DbapiExt as _, DbapiManager};
 use vaelx_laravel_resilience::{
@@ -36,46 +36,71 @@ use vaelx_laravel_resilience::{
 pub mod agent_oauth;
 pub mod alerts;
 pub mod bots;
+pub mod branding;
+pub mod claim_mapping;
 pub mod config;
 pub mod ext_store;
 pub mod gdpr;
 pub(crate) mod http_util;
+pub mod jwt_idp;
+pub mod ldap;
+pub mod mail;
 pub mod metrics;
 pub mod migrations;
+pub mod oauth2_idp;
 pub mod oidc_http;
 pub mod org;
+pub mod portal;
 pub mod proxy;
 pub mod rbac;
 pub mod routes;
 pub mod saml;
+pub mod saml_sp;
+pub mod saml_x509;
 pub mod scim;
 pub mod security;
 pub mod state;
+pub mod wsfed;
 
 pub use agent_oauth::{ActorClaim, AgentJwtClaims};
 pub use bots::{
     AccountKind, BotPolicy, BotSignal, CleanupReport, EmailRule, EmailRuleKind, OidcClientMeta,
     UserAccountMeta, cleanup_expired_bot_artifacts,
 };
+pub use branding::{LoginMethodsConfig, OrgBranding, PublicLoginProvider};
+pub use claim_mapping::{AttributeMapping, ResolvedIdentity};
 pub use config::{
     BootstrapConfigError, RouteEntry, UiMode, VaelspireBootstrapConfig, VaelspireRouteConfig,
     join_route_path, normalize_prefix,
 };
+pub use jwt_idp::JwtIdpConfig;
+pub use ldap::LdapIdpConfig;
+pub use mail::{EmailMessage, MailProviderKind, MailProviderView};
 pub use metrics::{ForwardAuthMethod, Metrics};
+pub use oauth2_idp::OAuth2IdpConfig;
 pub use org::{EmailPolicy, OrgDomain, OrgIdp, OrgPolicy};
 pub use proxy::ProxyApp;
-pub use rbac::{AppPermission, AppRole, EffectiveAccess, RbacGroup};
+pub use rbac::{AppPermission, AppRegistryEntry, AppRole, EffectiveAccess, RbacGroup};
 pub use routes::VaelspireRoutes;
 pub use saml::{
-    SamlServiceProvider, SamlSigningAlg, SamlSigningKey, SamlVerifyingKey, SignedSamlResponse,
-    build_signed_saml_response, build_signed_saml_response_with_key, derive_saml_key_for_alg,
-    derive_saml_p384_signing_key, derive_saml_signing_key, render_saml_metadata,
-    render_saml_metadata_for_key, verify_signed_saml_response,
+    SamlCertView, SamlServiceProvider, SamlSigningAlg, SamlSigningKey, SamlVerifyingKey,
+    SignedSamlResponse, build_signed_saml_response_with_signer, derive_saml_key_for_alg,
+    derive_saml_p384_signing_key, derive_saml_signing_key, extract_saml_attributes_from_xml,
+    render_saml_metadata_with_certs, verify_signed_saml_response,
     verify_signed_saml_response_with_key, verify_signed_saml_response_with_key_and_replay,
     verify_signed_saml_response_with_replay,
 };
+pub use saml_sp::{SamlIdpConfig, VerifiedInboundSaml, verify_and_extract_inbound_saml};
+pub use saml_x509::{
+    ParsedSamlIdpMetadata, ParsedX509Cert, SamlCertAlg, TenantSamlSigner, exc_c14n_element,
+    generate_self_signed_saml_cert, parse_saml_idp_metadata, parse_x509_der, parse_x509_pem_bundle,
+    verify_signature_with_cert,
+};
 pub use security::{AnomalyKind, IpCidr, IpSource};
-pub use state::{PendingSsoState, VaelspireState, install_default_tls_provider};
+pub use state::{
+    PendingSamlSpState, PendingSsoState, VaelspireState, install_default_tls_provider,
+};
+pub use wsfed::WsFedIdpConfig;
 
 /// Error returned while assembling the Vaelspire Laravel [`Application`].
 #[derive(Debug)]
@@ -231,12 +256,14 @@ fn canonical_origin(raw: &str) -> Option<String> {
 
 struct VaelspireCsrfMiddleware {
     allowed_origins: Vec<String>,
+    oidc_par_path: String,
     oidc_token_path: String,
     oidc_introspect_path: String,
     oidc_revoke_path: String,
     oidc_device_auth_path: String,
     oidc_register_path: String,
     discover_path: String,
+    saml_sso_path: String,
     outpost_prefix: String,
     sso_prefix: String,
 }
@@ -254,13 +281,19 @@ impl VaelspireCsrfMiddleware {
     }
 
     fn is_exempt_protocol_path(&self, path: &str) -> bool {
-        path == self.oidc_token_path
+        path == self.oidc_par_path
+            || path == self.oidc_token_path
             || path == self.oidc_introspect_path
             || path == self.oidc_revoke_path
             || path == self.oidc_device_auth_path
             || path == self.oidc_register_path
             || path == self.discover_path
-            || (path.starts_with(&self.sso_prefix) && path.ends_with("/callback"))
+            || path == self.saml_sso_path
+            || (path.starts_with(&self.sso_prefix)
+                && (path.ends_with("/callback")
+                    || path.ends_with("/acs")
+                    || path.ends_with("/jwt")
+                    || path.ends_with("/ldap/login")))
     }
 }
 
@@ -629,6 +662,7 @@ fn build_csrf_middleware(config: &VaelspireBootstrapConfig) -> VaelspireCsrfMidd
     }
     VaelspireCsrfMiddleware {
         allowed_origins,
+        oidc_par_path: join_route_path(&config.routes.oidc_prefix, "/oauth2/par"),
         oidc_token_path: join_route_path(&config.routes.oidc_prefix, "/oauth2/token"),
         oidc_introspect_path: join_route_path(&config.routes.oidc_prefix, "/oauth2/introspect"),
         oidc_revoke_path: join_route_path(&config.routes.oidc_prefix, "/oauth2/revoke"),
@@ -638,9 +672,75 @@ fn build_csrf_middleware(config: &VaelspireBootstrapConfig) -> VaelspireCsrfMidd
         ),
         oidc_register_path: join_route_path(&config.routes.oidc_prefix, "/oauth2/register"),
         discover_path: join_route_path(&config.routes.api_prefix, "/auth/discover"),
+        saml_sso_path: join_route_path(&config.routes.api_prefix, "/saml/sso"),
         outpost_prefix: join_route_path(&config.routes.api_prefix, "/outpost/"),
         sso_prefix: join_route_path(&config.routes.api_prefix, "/auth/sso/"),
     }
+}
+
+fn attach_proof_delivery(auth_cfg: VaelAuthConfig, state: VaelspireState) -> VaelAuthConfig {
+    auth_cfg.on_proof(move |email, kind, secret| {
+        let state_bg = state.clone();
+        let to = email.to_owned();
+        let token = zeroize::Zeroizing::new(secret.expose().to_owned());
+        let base_issuer = state_bg.config.issuer_url.trim_end_matches('/').to_owned();
+        let ui_prefix = {
+            let p = config::normalize_prefix(&state_bg.config.routes.ui_prefix);
+            if p.is_empty() { "/ui".to_owned() } else { p }
+        };
+        let (subject, action_label, target_url) = match kind {
+            TokenKind::EmailVerification => (
+                "Verify your email address",
+                "verification code",
+                format!("{base_issuer}{ui_prefix}/account"),
+            ),
+            TokenKind::EmailSignIn => (
+                "Your one-time sign-in code",
+                "one-time sign-in code",
+                format!("{base_issuer}{ui_prefix}/login"),
+            ),
+            TokenKind::PasswordReset => (
+                "Reset your Vaelspire password",
+                "password reset code",
+                format!("{base_issuer}{ui_prefix}/login"),
+            ),
+            TokenKind::Invitation => (
+                "You have been invited to Vaelspire",
+                "invitation token",
+                format!("{base_issuer}{ui_prefix}/register"),
+            ),
+        };
+        let text_body = format!(
+            "Use this {action_label} on {target_url}:\n\n{}\n",
+            token.as_str()
+        );
+        let msg = mail::EmailMessage {
+            to,
+            subject: subject.to_owned(),
+            text_body,
+            html_body: None,
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let (Some(dbapi), Some(vael_auth)) = (state_bg.dbapi.get(), state_bg.auth.get())
+                else {
+                    return;
+                };
+                if let Err(err) = mail::send_email_with_options(
+                    &state_bg,
+                    dbapi,
+                    vael_auth.tenant_id(),
+                    None,
+                    &msg,
+                    state_bg.config.allow_insecure_upstream,
+                )
+                .await
+                {
+                    tracing::warn!(error = %err, "failed to deliver auth proof email via tenant mail provider");
+                }
+            });
+        }
+    })
 }
 
 /// Assembles the Vaelspire [`Application`] from validated [`VaelspireBootstrapConfig`].
@@ -685,6 +785,7 @@ pub fn build_application(
     let audit_ip_mode = config.audit_ip_mode;
 
     let state = VaelspireState::initialize(config).map_err(VaelspireAppError::Init)?;
+    let auth_cfg = attach_proof_delivery(auth_cfg, state.clone());
     let bot_mw = BotPolicyMiddleware {
         state: state.clone(),
         sign_up_path: sign_up_path.clone(),

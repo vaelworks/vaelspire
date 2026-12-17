@@ -7,6 +7,9 @@ and Vaelspire adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+- **Repository & Container Organization Migration:** Transferred Vaelspire (`github.com/vaelworks/vaelspire`, container registry `ghcr.io/vaelworks/vaelspire`) from `github.com/neotales` to `github.com/vaelworks`.
+
 ## [0.0.0-alpha.0] - 2026-12-08
 
 ### Added

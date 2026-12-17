@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
+	import SendIcon from '@lucide/svelte/icons/send';
 	import {
 		getDiscovery,
 		getMetricsRaw,
@@ -7,6 +9,27 @@
 		type AlertTestResponse,
 		type DiscoveryDoc
 	} from '$lib/api';
+	import { Alert, AlertDescription } from '$lib/components/ui/alert/index.js';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import {
+		Card,
+		CardContent,
+		CardDescription,
+		CardHeader,
+		CardTitle
+	} from '$lib/components/ui/card/index.js';
+	import { Checkbox } from '$lib/components/ui/checkbox/index.js';
+	import { Input } from '$lib/components/ui/input/index.js';
+	import { Label } from '$lib/components/ui/label/index.js';
+	import { NativeSelect } from '$lib/components/ui/native-select/index.js';
+	import {
+		Table,
+		TableBody,
+		TableCell,
+		TableHead,
+		TableHeader,
+		TableRow
+	} from '$lib/components/ui/table/index.js';
 
 	let discovery = $state<DiscoveryDoc | null>(null);
 	let metrics = $state<Array<{ name: string; value: string }>>([]);
@@ -15,8 +38,8 @@
 	let error = $state<string | null>(null);
 
 	let severity = $state<'info' | 'warn' | 'critical'>('warn');
-	let alertTitle = $state('Console verification alert');
-	let alertSummary = $state('Test notification triggered from Vaelspire Web Console.');
+	let alertTitle = $state('');
+	let alertSummary = $state('');
 	let sending = $state(false);
 	let testResult = $state<AlertTestResponse | null>(null);
 	let timer: ReturnType<typeof setInterval> | null = null;
@@ -28,7 +51,9 @@
 			.filter((l) => l && !l.startsWith('#'))
 			.map((l) => {
 				const idx = l.lastIndexOf(' ');
-				return idx > 0 ? { name: l.slice(0, idx), value: l.slice(idx + 1) } : { name: l, value: '' };
+				return idx > 0
+					? { name: l.slice(0, idx), value: l.slice(idx + 1) }
+					: { name: l, value: '' };
 			});
 	}
 
@@ -50,8 +75,8 @@
 		try {
 			testResult = await sendTestAlert({
 				severity,
-				title: alertTitle,
-				summary: alertSummary
+				title: alertTitle.trim() || 'Console verification alert',
+				summary: alertSummary.trim() || 'Test notification triggered from Vaelspire Console.'
 			});
 		} catch (err) {
 			error = err instanceof Error ? err.message : 'Failed to dispatch test alert';
@@ -76,172 +101,186 @@
 	});
 
 	const filteredMetrics = $derived(
-		metrics.filter((m) => !metricFilter || m.name.toLowerCase().includes(metricFilter.toLowerCase()))
+		metrics
+			.filter((m) => !metricFilter || m.name.toLowerCase().includes(metricFilter.toLowerCase()))
+			.slice(0, 100)
 	);
 </script>
 
 <div class="space-y-6">
 	<div class="flex flex-wrap items-center justify-between gap-4">
 		<div>
-			<h1 class="text-2xl font-bold text-[#fafaf9]">Security Alerts &amp; Live Telemetry</h1>
-			<p class="mt-1 text-sm text-[#a8a29e]">
-				Multi-sink alerting (<code class="text-[#fde68a]">vaelspire-alerts</code>), GDPR privacy posture, and bounded-cardinality Prometheus metrics.
+			<h1 class="text-2xl font-bold text-foreground">Alerts &amp; Metrics</h1>
+			<p class="mt-1 text-sm text-muted-foreground">
+				Multi-sink security alerts, runtime privacy mode, and Prometheus telemetry.
 			</p>
 		</div>
 		<div class="flex items-center gap-3">
-			<label class="inline-flex items-center gap-2 text-xs text-[#d6d3d1] cursor-pointer">
-				<input type="checkbox" bind:checked={autoRefresh} class="accent-[#f59e0b]" />
-				Auto-refresh (3s)
-			</label>
-			<button type="button" onclick={refreshAll} class="vs-btn-secondary text-xs py-1.5 px-3">
-				Refresh Now
-			</button>
+			<div class="flex items-center gap-2">
+				<Checkbox id="alerts-auto-refresh" bind:checked={autoRefresh} />
+				<Label for="alerts-auto-refresh" class="cursor-pointer">Auto-refresh (3s)</Label>
+			</div>
+			<Button variant="outline" size="sm" onclick={refreshAll}>
+				<RefreshCwIcon class="size-3.5" aria-hidden="true" />
+				<span>Refresh Now</span>
+			</Button>
 		</div>
 	</div>
 
 	{#if error}
-		<div class="rounded-lg border border-[#dc2626]/50 bg-[#dc2626]/10 px-4 py-3 text-sm text-[#fca5a5]">
-			{error}
-		</div>
+		<Alert variant="destructive">
+			<AlertDescription>{error}</AlertDescription>
+		</Alert>
 	{/if}
 
-	<!-- Security & Privacy Posture -->
 	<section class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-		<div class="vs-card p-4">
-			<div class="text-xs uppercase tracking-wider text-[#a8a29e]">Active Alert Sinks</div>
-			<div class="mt-2 text-lg font-bold {discovery?.alerts?.enabled ? 'text-[#6ee7b7]' : 'text-[#fde68a]'}">
+		<Card class="gap-1.5 p-4">
+			<div class="text-xs font-medium text-muted-foreground">Alert Sinks</div>
+			<div
+				class="text-lg font-bold {discovery?.alerts?.enabled
+					? 'text-[var(--vael-status-success)]'
+					: 'text-[var(--vael-accent-text)]'}"
+			>
 				{discovery?.alerts?.enabled ? `${discovery.alerts.sinks.length} Configured` : 'None Active'}
 			</div>
-			<div class="mt-1 text-xs text-[#a8a29e] truncate">
-				{discovery?.alerts?.sinks?.length ? discovery.alerts.sinks.join(', ') : 'Pass --alerts-config or --alert-*-url'}
+			<div class="truncate text-xs text-muted-foreground">
+				{discovery?.alerts?.sinks?.length
+					? discovery.alerts.sinks.join(', ')
+					: 'Configure via CLI or alerts config'}
 			</div>
-		</div>
+		</Card>
 
-		<div class="vs-card p-4">
-			<div class="text-xs uppercase tracking-wider text-[#a8a29e]">GDPR Log Redaction</div>
-			<div class="mt-2 text-lg font-bold text-[#fde68a]">
+		<Card class="gap-1.5 p-4">
+			<div class="text-xs font-medium text-muted-foreground">Log Redaction</div>
+			<div class="text-lg font-bold text-[var(--vael-accent-text)]">
 				{discovery?.privacy?.pii_log_mode ?? 'masked'}
 			</div>
-			<div class="mt-1 text-xs text-[#a8a29e]">
-				Audit IP: {discovery?.privacy?.audit_ip_mode ?? 'full'} · Source: {discovery?.privacy?.ip_source ?? 'direct'}
+			<div class="text-xs text-muted-foreground">
+				Audit IP: {discovery?.privacy?.audit_ip_mode ?? 'full'}
 			</div>
-		</div>
+		</Card>
 
-		<div class="vs-card p-4">
-			<div class="text-xs uppercase tracking-wider text-[#a8a29e]">Session Timeout Policy</div>
-			<div class="mt-2 text-lg font-bold text-[#fafaf9]">
+		<Card class="gap-1.5 p-4">
+			<div class="text-xs font-medium text-muted-foreground">Session Timeout</div>
+			<div class="text-lg font-bold text-foreground">
 				{discovery?.session_policy?.sliding ? 'Sliding + Ceiling' : 'Fixed Lifetime'}
 			</div>
-			<div class="mt-1 text-xs text-[#a8a29e]">
-				Idle {discovery?.session_policy?.idle_secs ?? 86400}s · Max {discovery?.session_policy?.max_lifetime_secs ?? '∞'}s
+			<div class="text-xs text-muted-foreground">
+				Idle {discovery?.session_policy?.idle_secs ?? 86400}s
 			</div>
-		</div>
+		</Card>
 
-		<div class="vs-card p-4">
-			<div class="text-xs uppercase tracking-wider text-[#a8a29e]">WebAuthn Passkeys</div>
-			<div class="mt-2 text-lg font-bold {discovery?.passkey?.enabled ? 'text-[#6ee7b7]' : 'text-[#d6d3d1]'}">
-				{discovery?.passkey?.enabled ? 'Enabled' : 'Feature Off'}
+		<Card class="gap-1.5 p-4">
+			<div class="text-xs font-medium text-muted-foreground">WebAuthn Passkeys</div>
+			<div
+				class="text-lg font-bold {discovery?.passkey?.enabled
+					? 'text-[var(--vael-status-success)]'
+					: 'text-secondary-foreground'}"
+			>
+				{discovery?.passkey?.enabled ? 'Enabled' : 'Disabled'}
 			</div>
-			<div class="mt-1 text-xs text-[#a8a29e] truncate">
-				RP: {discovery?.passkey?.rp_id ?? 'localhost'}
+			<div class="truncate text-xs text-muted-foreground">
+				RP ID: {discovery?.passkey?.rp_id ?? 'localhost'}
 			</div>
-		</div>
+		</Card>
 	</section>
 
-	<!-- Interactive Test Alert Dispatcher -->
-	<section class="vs-card p-6 space-y-4">
-		<div>
-			<h2 class="text-lg font-semibold text-[#fde68a]">Dispatch Test Alert</h2>
-			<p class="text-xs text-[#a8a29e]">
-				Sends a synthetic alert to every configured sink (Webhook + HMAC-SHA256, Slack, Discord, Microsoft Teams, Gotify, ntfy, Twilio/Generic SMS, SMTP Email).
-			</p>
-		</div>
+	<Card>
+		<CardHeader>
+			<CardTitle class="text-[var(--vael-accent-text)]">Dispatch Test Alert</CardTitle>
+			<CardDescription>Send a synthetic event to verify active alert sinks.</CardDescription>
+		</CardHeader>
+		<CardContent>
+			<form onsubmit={handleSendTest} class="grid items-end gap-4 md:grid-cols-4">
+				<div class="space-y-1.5">
+					<Label for="sev">Severity</Label>
+					<NativeSelect id="sev" bind:value={severity}>
+						<option value="info">Info</option>
+						<option value="warn">Warn</option>
+						<option value="critical">Critical</option>
+					</NativeSelect>
+				</div>
+				<div class="space-y-1.5">
+					<Label for="atitle">Title</Label>
+					<Input id="atitle" bind:value={alertTitle} placeholder="e.g. Verification alert" />
+				</div>
+				<div class="space-y-1.5">
+					<Label for="asum">Summary</Label>
+					<Input id="asum" bind:value={alertSummary} placeholder="Short event summary" />
+				</div>
+				<Button type="submit" disabled={sending}>
+					<SendIcon class="size-3.5" aria-hidden="true" />
+					<span>{sending ? 'Dispatching...' : 'Send Test Alert'}</span>
+				</Button>
+			</form>
 
-		<form onsubmit={handleSendTest} class="grid gap-4 md:grid-cols-4 items-end">
-			<div>
-				<label for="sev" class="block text-xs font-medium text-[#d6d3d1] mb-1">Severity</label>
-				<select id="sev" bind:value={severity} class="vs-input w-full">
-					<option value="info">Info</option>
-					<option value="warn">Warn</option>
-					<option value="critical">Critical</option>
-				</select>
-			</div>
-			<div>
-				<label for="atitle" class="block text-xs font-medium text-[#d6d3d1] mb-1">Title</label>
-				<input id="atitle" bind:value={alertTitle} class="vs-input w-full" />
-			</div>
-			<div>
-				<label for="asum" class="block text-xs font-medium text-[#d6d3d1] mb-1">Summary</label>
-				<input id="asum" bind:value={alertSummary} class="vs-input w-full" />
-			</div>
-			<button type="submit" disabled={sending} class="vs-btn-primary">
-				{sending ? 'Dispatching...' : 'Send Test Alert'}
-			</button>
-		</form>
+			{#if testResult}
+				<Alert variant={testResult.enabled ? 'default' : 'warning'}>
+					<AlertDescription>
+						{#if !testResult.enabled}
+							<span>{testResult.message}</span>
+						{:else}
+							<div class="flex items-center gap-3 text-xs font-medium">
+								<span>
+									Succeeded:
+									<strong class="text-[var(--vael-status-success)]">
+										{testResult.succeeded ?? 0}
+									</strong>
+								</span>
+								<span>
+									Failed:
+									<strong class="text-destructive">{testResult.failed ?? 0}</strong>
+								</span>
+							</div>
+						{/if}
+					</AlertDescription>
+				</Alert>
+			{/if}
+		</CardContent>
+	</Card>
 
-		{#if testResult}
-			<div class="rounded-lg border border-[#44403c] bg-[#0c0a09] p-4 space-y-2 text-xs">
-				{#if !testResult.enabled}
-					<div class="text-[#fde68a]">{testResult.message}</div>
-				{:else}
-					<div class="flex items-center gap-3 text-[#fafaf9] font-medium">
-						<span>Succeeded: <strong class="text-[#6ee7b7]">{testResult.succeeded ?? 0}</strong></span>
-						<span>Failed: <strong class="text-[#fca5a5]">{testResult.failed ?? 0}</strong></span>
-					</div>
-					{#if testResult.outcomes?.length}
-						<div class="divide-y divide-[#292524]">
-							{#each testResult.outcomes as o}
-								<div class="py-1.5 flex items-center justify-between gap-2">
-									<span class="font-mono text-[#e7e5e4]">{o.sink}</span>
-									<span class={o.ok ? 'text-[#6ee7b7]' : 'text-[#fca5a5]'}>
-										{o.ok ? `DELIVERED (${o.attempts} attempt)` : `FAILED: ${o.error ?? 'error'}`}
-									</span>
-								</div>
-							{/each}
-						</div>
-					{/if}
-				{/if}
-			</div>
-		{/if}
-	</section>
-
-	<!-- Live Prometheus Metrics Table -->
-	<section class="vs-card p-6 space-y-4">
-		<div class="flex flex-wrap items-center justify-between gap-3">
-			<div>
-				<h2 class="text-lg font-semibold text-[#fde68a]">Prometheus Counters (<code>/metrics</code>)</h2>
-				<p class="text-xs text-[#a8a29e]">Bounded-cardinality operational &amp; security counters — zero PII labels.</p>
-			</div>
-			<input
+	<Card>
+		<CardHeader class="flex-row flex-wrap items-center justify-between gap-3">
+			<CardTitle class="text-[var(--vael-accent-text)]">Metrics (capped to 100)</CardTitle>
+			<Input
+				type="search"
 				bind:value={metricFilter}
-				placeholder="Filter metrics (e.g. forward_auth, oidc, anomaly)..."
-				class="vs-input w-72 text-xs"
+				placeholder="Filter metric name"
+				aria-label="Filter metrics"
+				class="max-w-xs"
 			/>
-		</div>
-
-		<div class="overflow-x-auto rounded-lg border border-[#292524]">
-			<table class="w-full text-left text-xs">
-				<thead class="bg-[#1c1917] text-[#a8a29e] uppercase tracking-wider">
-					<tr>
-						<th class="px-4 py-2.5">Metric Series</th>
-						<th class="px-4 py-2.5 text-right">Value</th>
-					</tr>
-				</thead>
-				<tbody class="divide-y divide-[#292524] bg-[#0c0a09]/60 font-mono">
-					{#if filteredMetrics.length === 0}
-						<tr>
-							<td colspan="2" class="px-4 py-6 text-center text-[#78716c]">No matching metric series yet.</td>
-						</tr>
-					{:else}
-						{#each filteredMetrics as m}
-							<tr class="hover:bg-[#1c1917]/60">
-								<td class="px-4 py-2 text-[#e7e5e4] break-all">{m.name}</td>
-								<td class="px-4 py-2 text-right font-semibold text-[#fde68a]">{m.value}</td>
-							</tr>
-						{/each}
-					{/if}
-				</tbody>
-			</table>
-		</div>
-	</section>
+		</CardHeader>
+		<CardContent>
+			<div class="max-h-96 overflow-y-auto">
+				<Table class="text-xs">
+					<TableHeader>
+						<TableRow>
+							<TableHead>Metric</TableHead>
+							<TableHead class="text-right">Value</TableHead>
+						</TableRow>
+					</TableHeader>
+					<TableBody>
+						{#if filteredMetrics.length === 0}
+							<TableRow>
+								<TableCell colspan={2} class="py-4 text-center text-muted-foreground">
+									No metrics match the filter.
+								</TableCell>
+							</TableRow>
+						{:else}
+							{#each filteredMetrics as m (m.name)}
+								<TableRow>
+									<TableCell class="font-mono">{m.name}</TableCell>
+									<TableCell
+										class="text-right font-mono text-[var(--vael-accent-text)] tabular-nums"
+									>
+										{m.value}
+									</TableCell>
+								</TableRow>
+							{/each}
+						{/if}
+					</TableBody>
+				</Table>
+			</div>
+		</CardContent>
+	</Card>
 </div>

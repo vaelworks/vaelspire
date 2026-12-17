@@ -8,16 +8,10 @@ use aes_gcm::aead::{Aead as _, KeyInit as _};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature as EdSignature, VerifyingKey};
 use laravel::axum::http::{HeaderValue, Method, StatusCode, header};
 use laravel::container::Inject;
 use laravel::http::{Request, Response};
 use neotales_dbapi::Pool;
-use ring::signature::{
-    ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, RSA_PKCS1_2048_8192_SHA256,
-    RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, RSA_PSS_2048_8192_SHA256,
-    RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512, UnparsedPublicKey,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -29,7 +23,10 @@ use vaelx_laravel_dbapi::DbapiManager;
 use vaelx_laravel_resilience::ResilientHttpClient;
 use zeroize::Zeroizing;
 
-use crate::config::VaelspireBootstrapConfig;
+use crate::claim_mapping::{
+    AttributeMapping, ResolvedIdentity, apply_mapped_roles, resolve_from_json_claims,
+};
+use crate::config::{VaelspireBootstrapConfig, join_route_path};
 use crate::ext_store::{
     bytes_param, decode_id_cell, exec, exec_insert_ignore, exec_upsert, fetch_all, fetch_one,
     i64_param, id_param, text_param,
@@ -39,6 +36,8 @@ use crate::http_util::{
     read_body_bytes, require_admin, resolve_headers_auth,
 };
 use crate::proxy::validate_outbound_url;
+use crate::saml_sp::{SamlIdpConfig, saml_sp_acs_url, saml_sp_entity_id};
+use crate::saml_x509::{parse_saml_idp_metadata, parse_x509_pem_bundle};
 use crate::state::{
     CachedOidcDiscovery, MAX_OIDC_DISCOVERY_CACHE, OIDC_DISCOVERY_TTL, PendingSsoState,
     VaelspireState,
@@ -159,7 +158,7 @@ pub struct OrgDomain {
     pub verified_at: Option<String>,
 }
 
-/// Self-service upstream OIDC or SAML 2.0 `IdP` record exposed at `/org/portal/idps`.
+/// Self-service upstream OIDC, Azure AD / Entra ID, or SAML 2.0 `IdP` record exposed at `/org/portal/idps`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct OrgIdp {
@@ -167,9 +166,9 @@ pub struct OrgIdp {
     pub id: String,
     /// Display name.
     pub name: String,
-    /// `"oidc"` or `"saml"`.
+    /// `"oidc"`, `"azure_ad"`, or `"saml"`.
     pub protocol: String,
-    /// Upstream OIDC issuer URL.
+    /// Upstream OIDC / Entra issuer URL or SAML `entityID`.
     pub issuer_url: String,
     /// Upstream OIDC client ID.
     pub client_id: String,
@@ -185,6 +184,24 @@ pub struct OrgIdp {
     pub group_claim: String,
     /// Whether active for Home Realm Discovery.
     pub enabled: bool,
+    /// Attribute and claim mapping rules for this `IdP`.
+    #[serde(default)]
+    pub attribute_mapping: AttributeMapping,
+    /// Protocol-specific non-secret configuration (`azure_tenant_id`, `cloud`, SAML `sso_url`, etc.).
+    #[serde(default)]
+    pub protocol_config: serde_json::Value,
+    /// Whether an X.509 certificate PEM bundle is stored for SAML signature verification.
+    #[serde(default)]
+    pub has_idp_cert: bool,
+    /// Redirect URI / ACS URL configured on the upstream `IdP`.
+    #[serde(default)]
+    pub callback_url: String,
+    /// SAML SP metadata endpoint URL (for `protocol == "saml"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sp_metadata_url: Option<String>,
+    /// SAML SP ACS endpoint URL (for `protocol == "saml"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acs_url: Option<String>,
 }
 
 /// Returns `true` if `domain` is a known public/consumer email domain.
@@ -311,7 +328,7 @@ fn derive_idp_secret_aead_key(digest_key: &[u8; 32]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn encrypt_idp_secret(digest_key: &[u8; 32], plaintext: &str) -> Result<String, ()> {
+pub(crate) fn encrypt_tenant_secret(digest_key: &[u8; 32], plaintext: &str) -> Result<String, ()> {
     if plaintext.is_empty() {
         return Ok(String::new());
     }
@@ -329,7 +346,7 @@ fn encrypt_idp_secret(digest_key: &[u8; 32], plaintext: &str) -> Result<String, 
     Ok(format!("{IDP_SECRET_PREFIX}{}", B64_STD.encode(packed)))
 }
 
-fn decrypt_idp_secret(digest_key: &[u8; 32], stored: &str) -> Result<String, ()> {
+pub(crate) fn decrypt_tenant_secret(digest_key: &[u8; 32], stored: &str) -> Result<String, ()> {
     if stored.is_empty() {
         return Ok(String::new());
     }
@@ -351,7 +368,9 @@ fn decrypt_idp_secret(digest_key: &[u8; 32], stored: &str) -> Result<String, ()>
     String::from_utf8(pt).map_err(|_| ())
 }
 
-async fn read_limited_json(resp: reqwest::Response) -> Result<serde_json::Value, String> {
+pub(crate) async fn read_limited_json(
+    resp: reqwest::Response,
+) -> Result<serde_json::Value, String> {
     if let Some(len) = resp.content_length()
         && u64::try_from(MAX_OUTBOUND_JSON_BYTES).is_ok_and(|max| len > max)
     {
@@ -785,6 +804,37 @@ struct CreateOrgIdpBody {
     group_claim: String,
     #[serde(default)]
     enabled: bool,
+    #[serde(default)]
+    attribute_mapping: Option<serde_json::Value>,
+    #[serde(default)]
+    protocol_config: Option<serde_json::Value>,
+    #[serde(default)]
+    idp_cert_pem: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateOrgIdpBody {
+    name: Option<String>,
+    issuer_url: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    metadata_xml: Option<String>,
+    jit_provisioning: Option<bool>,
+    default_role: Option<String>,
+    group_claim: Option<String>,
+    enabled: Option<bool>,
+    attribute_mapping: Option<serde_json::Value>,
+    protocol_config: Option<serde_json::Value>,
+    idp_cert_pem: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PreviewMappingBody {
+    claims: serde_json::Value,
+    #[serde(default)]
+    name_id: Option<String>,
+    #[serde(default)]
+    attribute_mapping: Option<serde_json::Value>,
 }
 
 const fn default_true() -> bool {
@@ -797,8 +847,429 @@ fn default_groups() -> String {
     "groups".to_owned()
 }
 
+fn azure_issuer_for_cloud(cloud: &str, tenant_id: &str) -> Result<String, &'static str> {
+    let clean_tid = tenant_id.trim();
+    if clean_tid.is_empty()
+        || clean_tid.len() > 128
+        || clean_tid
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+    {
+        return Err("invalid azure_tenant_id");
+    }
+    match cloud.trim().to_ascii_lowercase().as_str() {
+        "" | "global" => Ok(format!(
+            "https://login.microsoftonline.com/{clean_tid}/v2.0"
+        )),
+        "usgov" => Ok(format!("https://login.microsoftonline.us/{clean_tid}/v2.0")),
+        "china" => Ok(format!("https://login.chinacloudapi.cn/{clean_tid}/v2.0")),
+        _ => Err("azure cloud must be global, usgov, or china"),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn validate_idp_config_inputs(
+    state: &VaelspireState,
+    protocol: &str,
+    raw_issuer: &str,
+    raw_metadata_xml: &str,
+    raw_protocol_cfg: serde_json::Value,
+    raw_cert_pem: &str,
+) -> Result<(String, serde_json::Value, String), Response> {
+    let mut issuer_url = raw_issuer.trim().to_owned();
+    let mut cert_pem = raw_cert_pem.trim().to_owned();
+    let mut proto_val = match raw_protocol_cfg {
+        serde_json::Value::Null => json!({}),
+        serde_json::Value::Object(m) => serde_json::Value::Object(m),
+        _ => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "protocol_config must be a JSON object",
+            ));
+        }
+    };
+
+    match protocol {
+        "oidc" => {
+            if !state.config.allow_insecure_upstream && !issuer_url.starts_with("https://") {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "OIDC issuer_url must use https://",
+                ));
+            }
+            if let Err(msg) = validate_outbound_url(
+                &issuer_url,
+                &state.config,
+                state.config.allow_insecure_upstream,
+            )
+            .await
+            {
+                return Err(fail(StatusCode::BAD_REQUEST, msg));
+            }
+        }
+        "azure_ad" => {
+            let obj = proto_val.as_object_mut().ok_or_else(|| {
+                fail(StatusCode::BAD_REQUEST, "protocol_config must be an object")
+            })?;
+            let cloud = obj
+                .get("cloud")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "global".to_owned());
+            let azure_tid = obj
+                .get("azure_tenant_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("common")
+                .to_owned();
+            if issuer_url.is_empty() {
+                issuer_url = match azure_issuer_for_cloud(&cloud, &azure_tid) {
+                    Ok(u) => u,
+                    Err(msg) => return Err(fail(StatusCode::BAD_REQUEST, msg)),
+                };
+            }
+            if !state.config.allow_insecure_upstream && !issuer_url.starts_with("https://") {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Azure AD issuer_url must use https://",
+                ));
+            }
+            if let Err(msg) = validate_outbound_url(
+                &issuer_url,
+                &state.config,
+                state.config.allow_insecure_upstream,
+            )
+            .await
+            {
+                return Err(fail(StatusCode::BAD_REQUEST, msg));
+            }
+            if let Some(allowed) = obj.get("allowed_tenant_ids") {
+                let Some(arr) = allowed.as_array() else {
+                    return Err(fail(
+                        StatusCode::BAD_REQUEST,
+                        "allowed_tenant_ids must be an array",
+                    ));
+                };
+                if arr.len() > 64 {
+                    return Err(fail(
+                        StatusCode::BAD_REQUEST,
+                        "allowed_tenant_ids exceeds 64 entries",
+                    ));
+                }
+                for item in arr {
+                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(fail(
+                            StatusCode::BAD_REQUEST,
+                            "allowed_tenant_ids entries must be non-empty strings",
+                        ));
+                    };
+                    if s.len() > 128 || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return Err(fail(
+                            StatusCode::BAD_REQUEST,
+                            "invalid allowed_tenant_ids entry",
+                        ));
+                    }
+                }
+            }
+            obj.insert("cloud".to_owned(), json!(cloud));
+            obj.insert("azure_tenant_id".to_owned(), json!(azure_tid));
+        }
+        "saml" => {
+            let mut cfg: SamlIdpConfig = serde_json::from_value(proto_val)
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid SAML protocol_config"))?;
+            if !raw_metadata_xml.trim().is_empty() {
+                let meta = parse_saml_idp_metadata(raw_metadata_xml)
+                    .map_err(|msg| fail(StatusCode::BAD_REQUEST, &msg))?;
+                if cfg.entity_id.trim().is_empty() {
+                    cfg.entity_id = meta.entity_id.clone();
+                }
+                if issuer_url.is_empty() {
+                    issuer_url = meta.entity_id;
+                }
+                if cfg.sso_url.trim().is_empty() {
+                    cfg.sso_url = if cfg.binding == "post" {
+                        meta.sso_post_url
+                            .or(meta.sso_redirect_url)
+                            .unwrap_or_default()
+                    } else {
+                        meta.sso_redirect_url
+                            .or(meta.sso_post_url)
+                            .unwrap_or_default()
+                    };
+                }
+                if cfg.slo_url.trim().is_empty()
+                    && let Some(slo) = meta.slo_url
+                {
+                    cfg.slo_url = slo;
+                }
+                if cert_pem.is_empty() && !meta.signing_certs_pem.is_empty() {
+                    cert_pem = meta.signing_certs_pem.join("\n");
+                }
+            }
+            if cfg.entity_id.trim().is_empty() && !issuer_url.is_empty() {
+                cfg.entity_id = issuer_url.clone();
+            } else if issuer_url.is_empty() && !cfg.entity_id.trim().is_empty() {
+                issuer_url = cfg.entity_id.trim().to_owned();
+            }
+            if !matches!(
+                cfg.binding.trim().to_ascii_lowercase().as_str(),
+                "redirect" | "post"
+            ) {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "SAML binding must be redirect or post",
+                ));
+            }
+            cfg.binding = cfg.binding.trim().to_ascii_lowercase();
+            if !cfg.sso_url.trim().is_empty() {
+                if !state.config.allow_insecure_upstream
+                    && !cfg.sso_url.trim().starts_with("https://")
+                {
+                    return Err(fail(
+                        StatusCode::BAD_REQUEST,
+                        "SAML sso_url must use https://",
+                    ));
+                }
+                if let Err(msg) = validate_outbound_url(
+                    cfg.sso_url.trim(),
+                    &state.config,
+                    state.config.allow_insecure_upstream,
+                )
+                .await
+                {
+                    return Err(fail(StatusCode::BAD_REQUEST, msg));
+                }
+            }
+            if !cert_pem.is_empty() {
+                parse_x509_pem_bundle(&cert_pem)
+                    .map_err(|msg| fail(StatusCode::BAD_REQUEST, &msg))?;
+            }
+            proto_val = json!(cfg);
+        }
+        "ldap" => {
+            let raw_cfg: crate::ldap::LdapIdpConfig = serde_json::from_value(proto_val)
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid LDAP protocol_config"))?;
+            let valid =
+                crate::ldap::validate_ldap_config(&raw_cfg, state.config.allow_insecure_upstream)
+                    .map_err(|msg| fail(StatusCode::BAD_REQUEST, &msg))?;
+            if issuer_url.is_empty() {
+                let scheme = if valid.tls_mode == "ldaps" {
+                    "ldaps"
+                } else {
+                    "ldap"
+                };
+                issuer_url = format!("{scheme}://{}:{}", valid.host, valid.port);
+            }
+            proto_val = json!(valid);
+        }
+        "wsfed" => {
+            let mut cfg: crate::wsfed::WsFedIdpConfig =
+                serde_json::from_value(proto_val).map_err(|_| {
+                    fail(
+                        StatusCode::BAD_REQUEST,
+                        "invalid WS-Federation protocol_config",
+                    )
+                })?;
+            if !raw_metadata_xml.trim().is_empty() {
+                let meta = crate::wsfed::parse_wsfed_metadata_xml(raw_metadata_xml)
+                    .map_err(|msg| fail(StatusCode::BAD_REQUEST, &msg))?;
+                if cfg.issuer_uri.trim().is_empty() {
+                    cfg.issuer_uri = meta.entity_id.clone();
+                }
+                if issuer_url.is_empty() {
+                    issuer_url = meta.entity_id;
+                }
+                if cfg.signin_url.trim().is_empty()
+                    && let Some(u) = meta.passive_signin_url
+                {
+                    cfg.signin_url = u;
+                }
+                if cert_pem.is_empty() && !meta.signing_certs_pem.is_empty() {
+                    cert_pem = meta.signing_certs_pem.join("\n");
+                }
+            }
+            if cfg.issuer_uri.trim().is_empty() && !issuer_url.is_empty() {
+                cfg.issuer_uri = issuer_url.clone();
+            } else if issuer_url.is_empty() && !cfg.issuer_uri.trim().is_empty() {
+                issuer_url = cfg.issuer_uri.trim().to_owned();
+            }
+            if !cfg.signin_url.trim().is_empty() {
+                if !state.config.allow_insecure_upstream
+                    && !cfg.signin_url.trim().starts_with("https://")
+                {
+                    return Err(fail(
+                        StatusCode::BAD_REQUEST,
+                        "WS-Federation signin_url must use https://",
+                    ));
+                }
+                if let Err(msg) = validate_outbound_url(
+                    cfg.signin_url.trim(),
+                    &state.config,
+                    state.config.allow_insecure_upstream,
+                )
+                .await
+                {
+                    return Err(fail(StatusCode::BAD_REQUEST, msg));
+                }
+            }
+            if !cert_pem.is_empty() {
+                parse_x509_pem_bundle(&cert_pem)
+                    .map_err(|msg| fail(StatusCode::BAD_REQUEST, &msg))?;
+            }
+            proto_val = json!(cfg);
+        }
+        "jwt" => {
+            let raw_cfg: crate::jwt_idp::JwtIdpConfig =
+                serde_json::from_value(proto_val).map_err(|_| {
+                    fail(
+                        StatusCode::BAD_REQUEST,
+                        "invalid Federated JWT protocol_config",
+                    )
+                })?;
+            let valid = crate::jwt_idp::validate_jwt_idp_config(&raw_cfg, &state.config, &cert_pem)
+                .await
+                .map_err(|msg| fail(StatusCode::BAD_REQUEST, &msg))?;
+            proto_val = json!(valid);
+        }
+        "oauth2" | "github" | "x" => {
+            let valid =
+                crate::oauth2_idp::validate_oauth2_idp_config(protocol, &proto_val, &state.config)
+                    .await
+                    .map_err(|msg| fail(StatusCode::BAD_REQUEST, &msg))?;
+            if issuer_url.is_empty() {
+                issuer_url.clone_from(&valid.authorization_endpoint);
+            }
+            proto_val = json!(valid);
+        }
+        _ => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "protocol must be oidc, azure_ad, saml, ldap, wsfed, jwt, oauth2, github, or x",
+            ));
+        }
+    }
+
+    Ok((issuer_url, proto_val, cert_pem))
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn build_org_idp_view(
+    state: &VaelspireState,
+    id: Id,
+    name: String,
+    protocol: String,
+    issuer_url: String,
+    client_id: String,
+    has_client_secret: bool,
+    has_metadata_xml: bool,
+    jit_provisioning: bool,
+    default_role: String,
+    group_claim: String,
+    enabled: bool,
+    attribute_mapping: AttributeMapping,
+    protocol_config: serde_json::Value,
+    has_idp_cert: bool,
+) -> OrgIdp {
+    let callback_url = sso_callback_url(state, id);
+    let (sp_metadata_url, acs_url) = if protocol == "saml" {
+        let saml_cfg: SamlIdpConfig =
+            serde_json::from_value(protocol_config.clone()).unwrap_or_default();
+        let rel_meta = join_route_path(
+            &state.config.routes.api_prefix,
+            &format!("/auth/sso/saml/{id}/metadata"),
+        );
+        let default_meta = format!(
+            "{}{rel_meta}",
+            state.config.issuer_url.trim_end_matches('/')
+        );
+        let sp_meta = if saml_cfg.sp_entity_id.trim().is_empty() {
+            default_meta
+        } else {
+            let _ = saml_sp_entity_id(state, id, &saml_cfg);
+            default_meta
+        };
+        (Some(sp_meta), Some(saml_sp_acs_url(state, id)))
+    } else {
+        (None, None)
+    };
+    OrgIdp {
+        id: id.to_string(),
+        name,
+        protocol,
+        issuer_url,
+        client_id,
+        has_client_secret,
+        has_metadata_xml,
+        jit_provisioning,
+        default_role,
+        group_claim,
+        enabled,
+        attribute_mapping,
+        protocol_config,
+        has_idp_cert,
+        callback_url,
+        sp_metadata_url,
+        acs_url,
+    }
+}
+
+async fn save_idp_federation(
+    pool: &dyn Pool,
+    idp_id: Id,
+    tenant_id: Id,
+    mapping: &AttributeMapping,
+    protocol_config: &serde_json::Value,
+    idp_cert_pem: &str,
+) -> Result<(), Response> {
+    let map_json = serde_json::to_string(mapping).unwrap_or_else(|_| "{}".to_owned());
+    let cfg_json = serde_json::to_string(protocol_config).unwrap_or_else(|_| "{}".to_owned());
+    let now = Timestamp::now_utc().to_string();
+    let Ok(params) = (|| -> Result<_, neotales_dbapi::DbError> {
+        Ok([
+            id_param(idp_id)?,
+            id_param(tenant_id)?,
+            text_param(&map_json)?,
+            text_param(&cfg_json)?,
+            text_param(idp_cert_pem)?,
+            text_param(&now)?,
+        ])
+    })() else {
+        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error"));
+    };
+    exec_upsert(
+        pool,
+        "vs_idp_federation",
+        &[
+            "idp_id",
+            "tenant_id",
+            "attribute_mapping_json",
+            "protocol_config_json",
+            "idp_cert_pem",
+            "updated_at",
+        ],
+        &["idp_id"],
+        &[
+            "attribute_mapping_json",
+            "protocol_config_json",
+            "idp_cert_pem",
+            "updated_at",
+        ],
+        &params,
+    )
+    .await
+    .map_err(|_| {
+        fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to store IdP federation profile",
+        )
+    })?;
+    Ok(())
+}
+
 pub(crate) async fn list_org_idps(
-    _state: Inject<VaelspireState>,
+    state: Inject<VaelspireState>,
     auth: Inject<VaelAuth>,
     dbapi: Inject<DbapiManager>,
     request: Request,
@@ -815,9 +1286,14 @@ pub(crate) async fn list_org_idps(
     };
     let Ok(rows) = fetch_all(
         &*pool,
-        "SELECT id, name, protocol, issuer_url, client_id, client_secret, metadata_xml, \
-         jit_provisioning, default_role, group_claim, enabled \
-         FROM vs_org_idp WHERE tenant_id = ? ORDER BY created_at DESC",
+        "SELECT i.id, i.name, i.protocol, i.issuer_url, i.client_id, i.client_secret, i.metadata_xml, \
+                i.jit_provisioning, i.default_role, i.group_claim, i.enabled, \
+                COALESCE(f.attribute_mapping_json, '') AS attribute_mapping_json, \
+                COALESCE(f.protocol_config_json, '') AS protocol_config_json, \
+                COALESCE(f.idp_cert_pem, '') AS idp_cert_pem \
+         FROM vs_org_idp i \
+         LEFT JOIN vs_idp_federation f ON f.idp_id = i.id AND f.tenant_id = i.tenant_id \
+         WHERE i.tenant_id = ? ORDER BY i.created_at DESC",
         &[tid],
     )
     .await
@@ -827,31 +1303,53 @@ pub(crate) async fn list_org_idps(
     let idps: Vec<OrgIdp> = rows
         .iter()
         .filter_map(|r| {
-            let id = decode_id_cell(r, "id").ok()?.to_string();
-            Some(OrgIdp {
+            let id = decode_id_cell(r, "id").ok()?;
+            let protocol = r.read::<String>("protocol").unwrap_or_default();
+            let attribute_mapping = r
+                .read::<String>("attribute_mapping_json")
+                .ok()
+                .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+                .and_then(|s| serde_json::from_str::<AttributeMapping>(&s).ok())
+                .unwrap_or_else(|| AttributeMapping::for_protocol(&protocol))
+                .fill_empty_with_protocol(&protocol);
+            let protocol_config = r
+                .read::<String>("protocol_config_json")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            let has_idp_cert = !r
+                .read::<String>("idp_cert_pem")
+                .unwrap_or_default()
+                .trim()
+                .is_empty();
+            Some(build_org_idp_view(
+                &state,
                 id,
-                name: r.read("name").unwrap_or_default(),
-                protocol: r.read("protocol").unwrap_or_default(),
-                issuer_url: r.read("issuer_url").unwrap_or_default(),
-                client_id: r.read("client_id").unwrap_or_default(),
-                has_client_secret: !r
-                    .read::<String>("client_secret")
+                r.read("name").unwrap_or_default(),
+                protocol,
+                r.read("issuer_url").unwrap_or_default(),
+                r.read("client_id").unwrap_or_default(),
+                !r.read::<String>("client_secret")
                     .unwrap_or_default()
                     .is_empty(),
-                has_metadata_xml: !r
-                    .read::<String>("metadata_xml")
+                !r.read::<String>("metadata_xml")
                     .unwrap_or_default()
                     .is_empty(),
-                jit_provisioning: r.read::<i64>("jit_provisioning").unwrap_or(1) != 0,
-                default_role: r.read("default_role").unwrap_or_else(|_| "member".into()),
-                group_claim: r.read("group_claim").unwrap_or_else(|_| "groups".into()),
-                enabled: r.read::<i64>("enabled").unwrap_or(0) != 0,
-            })
+                r.read::<i64>("jit_provisioning").unwrap_or(1) != 0,
+                r.read("default_role").unwrap_or_else(|_| "member".into()),
+                r.read("group_claim").unwrap_or_else(|_| "groups".into()),
+                r.read::<i64>("enabled").unwrap_or(0) != 0,
+                attribute_mapping,
+                protocol_config,
+                has_idp_cert,
+            ))
         })
         .collect();
     ok_json(json!({ "idps": idps }))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn create_org_idp(
     state: Inject<VaelspireState>,
     auth: Inject<VaelAuth>,
@@ -870,28 +1368,41 @@ pub(crate) async fn create_org_idp(
         Err(r) => return r,
     };
     let protocol = body.protocol.trim().to_ascii_lowercase();
-    if protocol != "oidc" && protocol != "saml" {
-        return fail(StatusCode::BAD_REQUEST, "protocol must be oidc or saml");
+    if !matches!(
+        protocol.as_str(),
+        "oidc" | "azure_ad" | "saml" | "ldap" | "wsfed" | "jwt" | "oauth2" | "github" | "x"
+    ) {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "protocol must be oidc, azure_ad, saml, ldap, wsfed, jwt, oauth2, github, or x",
+        );
     }
     if body.name.trim().is_empty() {
         return fail(StatusCode::BAD_REQUEST, "IdP name cannot be empty");
     }
-    let issuer_url = body.issuer_url.trim().to_owned();
-    if protocol == "oidc" {
-        if !state.config.allow_insecure_upstream && !issuer_url.starts_with("https://") {
-            return fail(StatusCode::BAD_REQUEST, "OIDC issuer_url must use https://");
+    let mapping = match body.attribute_mapping {
+        Some(ref patch) => {
+            match AttributeMapping::for_protocol(&protocol).merge_json_patch(&protocol, patch) {
+                Ok(v) => v,
+                Err(msg) => return fail(StatusCode::BAD_REQUEST, &msg),
+            }
         }
-        if let Err(msg) = validate_outbound_url(
-            &issuer_url,
-            &state.config,
-            state.config.allow_insecure_upstream,
-        )
-        .await
-        {
-            return fail(StatusCode::BAD_REQUEST, msg);
-        }
-    }
-    let Ok(enc_secret) = encrypt_idp_secret(&state.config.digest_key, body.client_secret.trim())
+        None => AttributeMapping::for_protocol(&protocol),
+    };
+    let (issuer_url, protocol_config, cert_pem) = match validate_idp_config_inputs(
+        &state,
+        &protocol,
+        &body.issuer_url,
+        &body.metadata_xml,
+        body.protocol_config.unwrap_or_else(|| json!({})),
+        body.idp_cert_pem.as_deref().unwrap_or(""),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Ok(enc_secret) = encrypt_tenant_secret(&state.config.digest_key, body.client_secret.trim())
     else {
         return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -932,22 +1443,236 @@ pub(crate) async fn create_org_idp(
     {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "failed to save IdP");
     }
-    created_json(json!(OrgIdp {
-        id: id.to_string(),
-        name: body.name.trim().to_owned(),
+    if let Err(resp) = save_idp_federation(
+        &*pool,
+        id,
+        auth.tenant_id(),
+        &mapping,
+        &protocol_config,
+        &cert_pem,
+    )
+    .await
+    {
+        return resp;
+    }
+
+    created_json(json!(build_org_idp_view(
+        &state,
+        id,
+        body.name.trim().to_owned(),
         protocol,
         issuer_url,
-        client_id: body.client_id.trim().to_owned(),
-        has_client_secret: !body.client_secret.trim().is_empty(),
-        has_metadata_xml: !body.metadata_xml.trim().is_empty(),
-        jit_provisioning: body.jit_provisioning,
-        default_role: body.default_role.trim().to_owned(),
-        group_claim: body.group_claim.trim().to_owned(),
-        enabled: body.enabled,
-    }))
+        body.client_id.trim().to_owned(),
+        !body.client_secret.trim().is_empty(),
+        !body.metadata_xml.trim().is_empty(),
+        body.jit_provisioning,
+        body.default_role.trim().to_owned(),
+        body.group_claim.trim().to_owned(),
+        body.enabled,
+        mapping,
+        protocol_config,
+        !cert_pem.is_empty(),
+    )))
 }
 
-pub(crate) async fn test_org_idp(
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn update_org_idp(
+    state: Inject<VaelspireState>,
+    auth: Inject<VaelAuth>,
+    dbapi: Inject<DbapiManager>,
+    request: Request,
+) -> Response {
+    let Ok(pool) = dbapi.default_pool() else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable");
+    };
+    let (auth, _) = match require_admin(&auth, Some(&*pool), &request).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(iid) = request.route("id").and_then(|s| Id::parse_str(s).ok()) else {
+        return fail(StatusCode::BAD_REQUEST, "missing or invalid IdP id");
+    };
+    let body: UpdateOrgIdpBody = match parse_json_body(request).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let (Ok(tid), Ok(ip)) = (id_param(auth.tenant_id()), id_param(iid)) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error");
+    };
+    let Ok(row) = fetch_one(
+        &*pool,
+        "SELECT i.name, i.protocol, i.issuer_url, i.client_id, i.client_secret, i.metadata_xml, \
+                i.jit_provisioning, i.default_role, i.group_claim, i.enabled, \
+                COALESCE(f.attribute_mapping_json, '') AS attribute_mapping_json, \
+                COALESCE(f.protocol_config_json, '') AS protocol_config_json, \
+                COALESCE(f.idp_cert_pem, '') AS idp_cert_pem \
+         FROM vs_org_idp i \
+         LEFT JOIN vs_idp_federation f ON f.idp_id = i.id AND f.tenant_id = i.tenant_id \
+         WHERE i.tenant_id = ? AND i.id = ? LIMIT 1",
+        &[tid.clone(), ip.clone()],
+    )
+    .await
+    else {
+        return fail(StatusCode::NOT_FOUND, "IdP not found");
+    };
+
+    let protocol = row.read::<String>("protocol").unwrap_or_default();
+    let name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || row.read::<String>("name").unwrap_or_default(),
+            ToOwned::to_owned,
+        );
+    let raw_issuer = body.issuer_url.as_deref().map(str::trim).map_or_else(
+        || row.read::<String>("issuer_url").unwrap_or_default(),
+        ToOwned::to_owned,
+    );
+    let client_id = body.client_id.as_deref().map(str::trim).map_or_else(
+        || row.read::<String>("client_id").unwrap_or_default(),
+        ToOwned::to_owned,
+    );
+    let existing_enc = row.read::<String>("client_secret").unwrap_or_default();
+    let enc_secret = match body.client_secret.as_deref().map(str::trim) {
+        Some(new_sec) if !new_sec.is_empty() => {
+            let Ok(enc) = encrypt_tenant_secret(&state.config.digest_key, new_sec) else {
+                return fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "secret encryption failed",
+                );
+            };
+            enc
+        }
+        _ => existing_enc,
+    };
+    let metadata_xml = body.metadata_xml.as_deref().map(str::trim).map_or_else(
+        || row.read::<String>("metadata_xml").unwrap_or_default(),
+        ToOwned::to_owned,
+    );
+    let jit_provisioning = body
+        .jit_provisioning
+        .unwrap_or_else(|| row.read::<i64>("jit_provisioning").unwrap_or(1) != 0);
+    let default_role = body.default_role.as_deref().map(str::trim).map_or_else(
+        || {
+            row.read::<String>("default_role")
+                .unwrap_or_else(|_| "member".into())
+        },
+        ToOwned::to_owned,
+    );
+    let group_claim = body.group_claim.as_deref().map(str::trim).map_or_else(
+        || {
+            row.read::<String>("group_claim")
+                .unwrap_or_else(|_| "groups".into())
+        },
+        ToOwned::to_owned,
+    );
+    let enabled = body
+        .enabled
+        .unwrap_or_else(|| row.read::<i64>("enabled").unwrap_or(0) != 0);
+
+    let existing_mapping = row
+        .read::<String>("attribute_mapping_json")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+        .and_then(|s| serde_json::from_str::<AttributeMapping>(&s).ok())
+        .unwrap_or_else(|| AttributeMapping::for_protocol(&protocol));
+    let mapping = match body.attribute_mapping {
+        Some(ref patch) => match existing_mapping.merge_json_patch(&protocol, patch) {
+            Ok(v) => v,
+            Err(msg) => return fail(StatusCode::BAD_REQUEST, &msg),
+        },
+        None => existing_mapping.fill_empty_with_protocol(&protocol),
+    };
+
+    let raw_proto_cfg = body.protocol_config.unwrap_or_else(|| {
+        row.read::<String>("protocol_config_json")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .unwrap_or_else(|| json!({}))
+    });
+    let raw_cert_pem = body
+        .idp_cert_pem
+        .unwrap_or_else(|| row.read::<String>("idp_cert_pem").unwrap_or_default());
+
+    let (issuer_url, protocol_config, cert_pem) = match validate_idp_config_inputs(
+        &state,
+        &protocol,
+        &raw_issuer,
+        &metadata_xml,
+        raw_proto_cfg,
+        &raw_cert_pem,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let Ok(upd_params) = (|| -> Result<_, neotales_dbapi::DbError> {
+        Ok([
+            text_param(&name)?,
+            text_param(&issuer_url)?,
+            text_param(&client_id)?,
+            text_param(&enc_secret)?,
+            text_param(&metadata_xml)?,
+            i64_param(i64::from(jit_provisioning))?,
+            text_param(&default_role)?,
+            text_param(&group_claim)?,
+            i64_param(i64::from(enabled))?,
+            tid,
+            ip,
+        ])
+    })() else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error");
+    };
+    if exec(
+        &*pool,
+        "UPDATE vs_org_idp SET name = ?, issuer_url = ?, client_id = ?, client_secret = ?, \
+         metadata_xml = ?, jit_provisioning = ?, default_role = ?, group_claim = ?, enabled = ? \
+         WHERE tenant_id = ? AND id = ?",
+        &upd_params,
+    )
+    .await
+    .is_err()
+    {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "failed to update IdP");
+    }
+    if let Err(resp) = save_idp_federation(
+        &*pool,
+        iid,
+        auth.tenant_id(),
+        &mapping,
+        &protocol_config,
+        &cert_pem,
+    )
+    .await
+    {
+        return resp;
+    }
+
+    ok_json(json!(build_org_idp_view(
+        &state,
+        iid,
+        name,
+        protocol,
+        issuer_url,
+        client_id,
+        !enc_secret.is_empty(),
+        !metadata_xml.is_empty(),
+        jit_provisioning,
+        default_role,
+        group_claim,
+        enabled,
+        mapping,
+        protocol_config,
+        !cert_pem.is_empty(),
+    )))
+}
+
+pub(crate) async fn preview_idp_mapping(
     _state: Inject<VaelspireState>,
     auth: Inject<VaelAuth>,
     dbapi: Inject<DbapiManager>,
@@ -960,18 +1685,108 @@ pub(crate) async fn test_org_idp(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let Some(raw_id) = request.route("id") else {
-        return fail(StatusCode::BAD_REQUEST, "missing IdP id");
+    let Some(iid) = request.route("id").and_then(|s| Id::parse_str(s).ok()) else {
+        return fail(StatusCode::BAD_REQUEST, "missing or invalid IdP id");
     };
-    let Ok(iid) = Id::parse_str(raw_id) else {
-        return fail(StatusCode::BAD_REQUEST, "invalid IdP id");
+    let body: PreviewMappingBody = match parse_json_body(request).await {
+        Ok(b) => b,
+        Err(r) => return r,
     };
     let (Ok(tid), Ok(ip)) = (id_param(auth.tenant_id()), id_param(iid)) else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error");
     };
     let Ok(row) = fetch_one(
         &*pool,
-        "SELECT protocol, issuer_url, client_id, metadata_xml FROM vs_org_idp WHERE tenant_id = ? AND id = ? LIMIT 1",
+        "SELECT i.protocol, COALESCE(f.attribute_mapping_json, '') AS attribute_mapping_json \
+         FROM vs_org_idp i \
+         LEFT JOIN vs_idp_federation f ON f.idp_id = i.id AND f.tenant_id = i.tenant_id \
+         WHERE i.tenant_id = ? AND i.id = ? LIMIT 1",
+        &[tid, ip],
+    )
+    .await
+    else {
+        return fail(StatusCode::NOT_FOUND, "IdP not found");
+    };
+    let protocol = row.read::<String>("protocol").unwrap_or_default();
+    let stored_mapping = row
+        .read::<String>("attribute_mapping_json")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+        .and_then(|s| serde_json::from_str::<AttributeMapping>(&s).ok())
+        .unwrap_or_else(|| AttributeMapping::for_protocol(&protocol));
+    let mapping = match body.attribute_mapping {
+        Some(ref patch) => match stored_mapping.merge_json_patch(&protocol, patch) {
+            Ok(v) => v,
+            Err(msg) => return fail(StatusCode::BAD_REQUEST, &msg),
+        },
+        None => stored_mapping.fill_empty_with_protocol(&protocol),
+    };
+
+    let resolved = if protocol == "saml" {
+        let mut attrs = std::collections::BTreeMap::new();
+        if let Some(obj) = body.claims.as_object() {
+            for (k, v) in obj {
+                let vals = match v {
+                    serde_json::Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect(),
+                    serde_json::Value::String(s) => vec![s.clone()],
+                    serde_json::Value::Bool(b) => vec![b.to_string()],
+                    serde_json::Value::Number(n) => vec![n.to_string()],
+                    _ => Vec::new(),
+                };
+                attrs.insert(k.clone(), vals);
+            }
+        }
+        crate::claim_mapping::resolve_from_attributes(&mapping, &attrs, body.name_id.as_deref())
+    } else {
+        resolve_from_json_claims(&mapping, &body.claims, None)
+    };
+    ok_json(json!({
+        "idp_id": iid.to_string(),
+        "protocol": protocol,
+        "resolved": resolved,
+    }))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn test_org_idp(
+    state: Inject<VaelspireState>,
+    auth: Inject<VaelAuth>,
+    dbapi: Inject<DbapiManager>,
+    request: Request,
+) -> Response {
+    let Ok(pool) = dbapi.default_pool() else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable");
+    };
+    let (auth, _) = match require_admin(&auth, Some(&*pool), &request).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(raw_id) = request.route("id").map(ToOwned::to_owned) else {
+        return fail(StatusCode::BAD_REQUEST, "missing IdP id");
+    };
+    let Ok(iid) = Id::parse_str(&raw_id) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid IdP id");
+    };
+    let body_bytes = read_body_bytes(request).await.unwrap_or_default();
+    let live_probe = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+        .ok()
+        .and_then(|v| v["live"].as_bool())
+        .unwrap_or(false);
+
+    let (Ok(tid), Ok(ip)) = (id_param(auth.tenant_id()), id_param(iid)) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error");
+    };
+    let Ok(row) = fetch_one(
+        &*pool,
+        "SELECT i.protocol, i.issuer_url, i.client_id, i.client_secret, i.metadata_xml, \
+                COALESCE(f.protocol_config_json, '') AS protocol_config_json, \
+                COALESCE(f.idp_cert_pem, '') AS idp_cert_pem \
+         FROM vs_org_idp i \
+         LEFT JOIN vs_idp_federation f ON f.idp_id = i.id AND f.tenant_id = i.tenant_id \
+         WHERE i.tenant_id = ? AND i.id = ? LIMIT 1",
         &[tid, ip],
     )
     .await
@@ -981,22 +1796,125 @@ pub(crate) async fn test_org_idp(
     let protocol = row.read::<String>("protocol").unwrap_or_default();
     let issuer = row.read::<String>("issuer_url").unwrap_or_default();
     let client_id = row.read::<String>("client_id").unwrap_or_default();
+    let enc_secret = row.read::<String>("client_secret").unwrap_or_default();
     let metadata_xml = row.read::<String>("metadata_xml").unwrap_or_default();
+    let proto_cfg: serde_json::Value = row
+        .read::<String>("protocol_config_json")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let idp_cert_pem = row.read::<String>("idp_cert_pem").unwrap_or_default();
 
     let mut checks = Vec::new();
     let mut ok = true;
-    if protocol == "oidc" {
+    if protocol == "oidc" || protocol == "azure_ad" {
         let issuer_ok = issuer.starts_with("https://") || issuer.starts_with("http://127.0.0.1");
         checks.push(json!({ "check": "issuer_url_https", "ok": issuer_ok }));
         let cid_ok = !client_id.is_empty();
         checks.push(json!({ "check": "client_id_present", "ok": cid_ok }));
         ok = issuer_ok && cid_ok;
+        if protocol == "azure_ad" {
+            let tid_present = !proto_cfg["azure_tenant_id"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty();
+            checks.push(json!({ "check": "azure_tenant_id_present", "ok": tid_present }));
+            ok &= tid_present;
+        }
     } else if protocol == "saml" {
-        let has_entity = metadata_xml.contains("EntityDescriptor");
-        let has_sso = metadata_xml.contains("SingleSignOnService");
-        checks.push(json!({ "check": "saml_entity_descriptor", "ok": has_entity }));
-        checks.push(json!({ "check": "saml_sso_service", "ok": has_sso }));
-        ok = has_entity && has_sso;
+        let saml_cfg: SamlIdpConfig = serde_json::from_value(proto_cfg).unwrap_or_default();
+        let meta_parsed = parse_saml_idp_metadata(&metadata_xml).ok();
+        let entity_ok = !issuer.trim().is_empty()
+            || !saml_cfg.entity_id.trim().is_empty()
+            || meta_parsed
+                .as_ref()
+                .is_some_and(|m| !m.entity_id.is_empty());
+        let sso_ok = !saml_cfg.sso_url.trim().is_empty()
+            || meta_parsed
+                .as_ref()
+                .is_some_and(|m| m.sso_redirect_url.is_some() || m.sso_post_url.is_some());
+        let cert_pem = if idp_cert_pem.trim().is_empty() {
+            meta_parsed
+                .as_ref()
+                .map_or_default(|m| m.signing_certs_pem.join("\n"))
+        } else {
+            idp_cert_pem
+        };
+        let certs = parse_x509_pem_bundle(&cert_pem).unwrap_or_default();
+        let now = time::OffsetDateTime::now_utc();
+        let cert_ok = certs.iter().any(|c| c.is_currently_valid(now));
+        let fingerprints: Vec<String> =
+            certs.iter().map(|c| c.fingerprint_sha256.clone()).collect();
+        checks.push(json!({ "check": "saml_entity_id", "ok": entity_ok }));
+        checks.push(json!({ "check": "saml_sso_url", "ok": sso_ok }));
+        checks.push(json!({ "check": "saml_x509_certificate_valid", "ok": cert_ok, "fingerprints": fingerprints }));
+        ok = entity_ok && sso_ok && cert_ok;
+    } else if protocol == "ldap" {
+        let raw_ldap: crate::ldap::LdapIdpConfig =
+            serde_json::from_value(proto_cfg).unwrap_or_default();
+        let cfg_res =
+            crate::ldap::validate_ldap_config(&raw_ldap, state.config.allow_insecure_upstream);
+        checks.push(json!({ "check": "ldap_config_valid", "ok": cfg_res.is_ok() }));
+        ok = cfg_res.is_ok();
+        if live_probe && let Ok(ref valid_cfg) = cfg_res {
+            let bind_pw = Zeroizing::new(
+                decrypt_tenant_secret(&state.config.digest_key, &enc_secret).unwrap_or_default(),
+            );
+            let live_res = crate::ldap::probe_ldap_connection(valid_cfg, &bind_pw).await;
+            checks.push(json!({
+                "check": "ldap_live_connect",
+                "ok": live_res.is_ok(),
+                "detail": live_res.err().unwrap_or_else(|| "ok".to_owned()),
+            }));
+            ok &= checks
+                .last()
+                .and_then(|c| c["ok"].as_bool())
+                .unwrap_or(false);
+        }
+    } else if protocol == "wsfed" {
+        let ws_cfg: crate::wsfed::WsFedIdpConfig =
+            serde_json::from_value(proto_cfg).unwrap_or_default();
+        let meta = crate::wsfed::parse_wsfed_metadata_xml(&metadata_xml).ok();
+        let issuer_ok = !ws_cfg.issuer_uri.trim().is_empty() || !issuer.trim().is_empty();
+        let signin_ok = !ws_cfg.signin_url.trim().is_empty()
+            || meta
+                .as_ref()
+                .is_some_and(|m| m.passive_signin_url.is_some());
+        let cert_pem = if idp_cert_pem.trim().is_empty() {
+            meta.as_ref()
+                .map_or_default(|m| m.signing_certs_pem.join("\n"))
+        } else {
+            idp_cert_pem
+        };
+        let certs = parse_x509_pem_bundle(&cert_pem).unwrap_or_default();
+        let now = time::OffsetDateTime::now_utc();
+        let cert_ok = certs.iter().any(|c| c.is_currently_valid(now));
+        checks.push(json!({ "check": "wsfed_issuer_uri", "ok": issuer_ok }));
+        checks.push(json!({ "check": "wsfed_signin_url", "ok": signin_ok }));
+        checks.push(json!({ "check": "wsfed_x509_certificate_valid", "ok": cert_ok }));
+        ok = issuer_ok && signin_ok && cert_ok;
+    } else if protocol == "jwt" {
+        let jwt_cfg: crate::jwt_idp::JwtIdpConfig =
+            serde_json::from_value(proto_cfg).unwrap_or_default();
+        let hmac_listed = jwt_cfg.allowed_algs.iter().any(|a| a.starts_with("HS"));
+        let has_key = !idp_cert_pem.trim().is_empty()
+            || !jwt_cfg.jwks_uri.trim().is_empty()
+            || (hmac_listed && !enc_secret.is_empty());
+        checks.push(json!({ "check": "jwt_verification_key_configured", "ok": has_key }));
+        checks.push(
+            json!({ "check": "jwt_allowed_algs_present", "ok": !jwt_cfg.allowed_algs.is_empty() }),
+        );
+        ok = has_key && !jwt_cfg.allowed_algs.is_empty();
+    } else if matches!(protocol.as_str(), "oauth2" | "github" | "x") {
+        let cfg_res =
+            crate::oauth2_idp::validate_oauth2_idp_config(&protocol, &proto_cfg, &state.config)
+                .await;
+        let cid_ok = !client_id.trim().is_empty();
+        checks.push(json!({ "check": "oauth2_endpoints_valid", "ok": cfg_res.is_ok() }));
+        checks.push(json!({ "check": "client_id_present", "ok": cid_ok }));
+        ok = cfg_res.is_ok() && cid_ok;
     }
 
     ok_json(json!({
@@ -1029,6 +1947,12 @@ pub(crate) async fn delete_org_idp(
     let (Ok(tid), Ok(ip)) = (id_param(auth.tenant_id()), id_param(iid)) else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error");
     };
+    let _ = exec(
+        &*pool,
+        "DELETE FROM vs_idp_federation WHERE tenant_id = ? AND idp_id = ?",
+        &[tid.clone(), ip.clone()],
+    )
+    .await;
     match exec(
         &*pool,
         "DELETE FROM vs_org_idp WHERE tenant_id = ? AND id = ?",
@@ -1194,6 +2118,7 @@ fn build_sso_authorize_url(
     sso_state: &str,
     nonce: &str,
     code_challenge: &str,
+    scope: &str,
 ) -> Result<url::Url, Response> {
     let Ok(mut auth_url) = url::Url::parse(&disc.authorization_endpoint) else {
         return Err(fail(
@@ -1206,7 +2131,7 @@ fn build_sso_authorize_url(
         .append_pair("response_type", "code")
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", redirect_uri)
-        .append_pair("scope", "openid email profile")
+        .append_pair("scope", scope)
         .append_pair("state", sso_state)
         .append_pair("nonce", nonce)
         .append_pair("code_challenge", code_challenge)
@@ -1214,6 +2139,7 @@ fn build_sso_authorize_url(
     Ok(auth_url)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn sso_start(
     state: Inject<VaelspireState>,
     auth: Inject<VaelAuth>,
@@ -1239,7 +2165,11 @@ pub(crate) async fn sso_start(
     };
     let Ok(row) = fetch_one(
         &*pool,
-        "SELECT protocol, issuer_url, client_id, enabled FROM vs_org_idp WHERE tenant_id = ? AND id = ? LIMIT 1",
+        "SELECT i.protocol, i.issuer_url, i.client_id, i.enabled, \
+                COALESCE(f.protocol_config_json, '') AS protocol_config_json \
+         FROM vs_org_idp i \
+         LEFT JOIN vs_idp_federation f ON f.idp_id = i.id AND f.tenant_id = i.tenant_id \
+         WHERE i.tenant_id = ? AND i.id = ? LIMIT 1",
         &[tid, ip],
     )
     .await
@@ -1249,14 +2179,78 @@ pub(crate) async fn sso_start(
     if row.read::<i64>("enabled").unwrap_or(0) == 0 {
         return fail(StatusCode::FORBIDDEN, "upstream IdP is disabled");
     }
-    if row.read::<String>("protocol").unwrap_or_default() != "oidc" {
+    let protocol = row.read::<String>("protocol").unwrap_or_default();
+    if protocol == "saml" {
+        return crate::saml_sp::start_saml_sso(&state, &*pool, auth.tenant_id(), iid, &headers)
+            .await;
+    }
+    if protocol == "wsfed" {
+        return crate::wsfed::start_wsfed_sso(&state, &*pool, auth.tenant_id(), iid, &headers)
+            .await;
+    }
+    if protocol == "jwt" {
+        return crate::jwt_idp::start_jwt_sso(&state, &*pool, auth.tenant_id(), iid, &headers)
+            .await;
+    }
+    if matches!(protocol.as_str(), "oauth2" | "github" | "x") {
+        return crate::oauth2_idp::start_oauth2_sso(
+            &state,
+            &*pool,
+            auth.tenant_id(),
+            iid,
+            &headers,
+        )
+        .await;
+    }
+    if protocol == "ldap" {
         return fail(
             StatusCode::BAD_REQUEST,
-            "only OIDC upstream IdPs support /auth/sso/{id}/start",
+            "LDAP uses credential submission at POST /auth/sso/{id}/ldap/login",
+        );
+    }
+    if protocol != "oidc" && protocol != "azure_ad" {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "unsupported IdP protocol for /auth/sso/{id}/start",
         );
     }
     let issuer = row.read::<String>("issuer_url").unwrap_or_default();
     let client_id = row.read::<String>("client_id").unwrap_or_default();
+    let proto_cfg: serde_json::Value = row
+        .read::<String>("protocol_config_json")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let allowed_tenant_ids: Vec<String> = proto_cfg["allowed_tenant_ids"]
+        .as_array()
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        });
+    let scope_str = proto_cfg["scopes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if protocol == "azure_ad" {
+                "openid profile email".to_owned()
+            } else {
+                "openid email profile".to_owned()
+            }
+        });
+
     let disc = match fetch_upstream_oidc_endpoints(&state, &issuer).await {
         Ok(d) => d,
         Err(resp) => return resp,
@@ -1273,6 +2267,7 @@ pub(crate) async fn sso_start(
         &sso_state,
         &nonce,
         &code_challenge,
+        &scope_str,
     ) {
         Ok(u) => u,
         Err(resp) => return resp,
@@ -1290,6 +2285,8 @@ pub(crate) async fn sso_start(
             token_endpoint: disc.token_endpoint,
             userinfo_endpoint: disc.userinfo_endpoint,
             jwks_uri: disc.jwks_uri,
+            protocol,
+            allowed_tenant_ids,
             created_at: now_inst,
             expires_at: now_inst + Duration::from_secs(600),
         },
@@ -1321,7 +2318,7 @@ pub(crate) async fn sso_start(
     resp
 }
 
-fn format_sso_state_cookie(value: &str, secure: bool, max_age_secs: i64) -> String {
+pub(crate) fn format_sso_state_cookie(value: &str, secure: bool, max_age_secs: i64) -> String {
     let sec = if secure { "; Secure" } else { "" };
     format!(
         "{SSO_STATE_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{sec}"
@@ -1448,7 +2445,7 @@ async fn fetch_upstream_oidc_endpoints(
     Ok(cached)
 }
 
-fn verify_sso_callback_params(
+pub(crate) fn verify_sso_callback_params(
     state: &VaelspireState,
     tenant_id: Id,
     iid: Id,
@@ -1493,34 +2490,159 @@ fn verify_sso_callback_params(
     Ok((code.clone(), pending))
 }
 
-async fn load_org_idp_credentials(
+pub(crate) async fn load_org_idp_credentials(
     pool: &dyn Pool,
     tenant_id: Id,
     idp_id: Id,
     digest_key: &[u8; 32],
-) -> Result<(String, String, bool), Response> {
+) -> Result<(String, String, bool, String, AttributeMapping), Response> {
     let (Ok(tid), Ok(ip)) = (id_param(tenant_id), id_param(idp_id)) else {
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error"));
     };
     let Ok(row) = fetch_one(
         pool,
-        "SELECT client_id, client_secret, jit_provisioning FROM vs_org_idp WHERE tenant_id = ? AND id = ? LIMIT 1",
+        "SELECT i.protocol, i.client_id, i.client_secret, i.jit_provisioning, i.default_role, \
+                COALESCE(f.attribute_mapping_json, '') AS attribute_mapping_json \
+         FROM vs_org_idp i \
+         LEFT JOIN vs_idp_federation f ON f.idp_id = i.id AND f.tenant_id = i.tenant_id \
+         WHERE i.tenant_id = ? AND i.id = ? LIMIT 1",
         &[tid, ip],
     )
     .await
     else {
         return Err(fail(StatusCode::NOT_FOUND, "IdP not found"));
     };
+    let protocol = row.read::<String>("protocol").unwrap_or_default();
     let client_id = row.read::<String>("client_id").unwrap_or_default();
     let stored_secret = row.read::<String>("client_secret").unwrap_or_default();
-    let Ok(client_secret) = decrypt_idp_secret(digest_key, &stored_secret) else {
+    let Ok(client_secret) = decrypt_tenant_secret(digest_key, &stored_secret) else {
         return Err(fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed to decrypt IdP secret",
         ));
     };
     let jit_enabled = row.read::<i64>("jit_provisioning").unwrap_or(1) != 0;
-    Ok((client_id, client_secret, jit_enabled))
+    let default_role = row
+        .read::<String>("default_role")
+        .unwrap_or_else(|_| "member".into());
+    let mapping = row
+        .read::<String>("attribute_mapping_json")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+        .and_then(|s| serde_json::from_str::<AttributeMapping>(&s).ok())
+        .unwrap_or_else(|| AttributeMapping::for_protocol(&protocol))
+        .fill_empty_with_protocol(&protocol);
+    Ok((client_id, client_secret, jit_enabled, default_role, mapping))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_sso_login(
+    state: &VaelspireState,
+    auth: &VaelAuth,
+    pool: &dyn Pool,
+    idp_id: Id,
+    jit_enabled: bool,
+    default_role: &str,
+    mapping: &AttributeMapping,
+    identity: &ResolvedIdentity,
+) -> Response {
+    let Some(email) = identity.email.as_deref().filter(|s| !s.is_empty()) else {
+        return fail(StatusCode::BAD_GATEWAY, "upstream missing email claim");
+    };
+    let Some(ext_id) = identity.external_id.as_deref().filter(|s| !s.is_empty()) else {
+        return fail(StatusCode::BAD_GATEWAY, "upstream missing subject");
+    };
+
+    let policy = load_org_policy(pool, auth.tenant_id()).await;
+    let verified_domains = load_verified_domains(pool, auth.tenant_id()).await;
+    if let Err(reason) =
+        validate_email_against_policy(email, policy.email_policy, &verified_domains)
+    {
+        return fail(StatusCode::FORBIDDEN, reason);
+    }
+    if state.config.enable_bots {
+        let decision =
+            crate::bots::evaluate_email_access(pool, auth.tenant_id(), email, false).await;
+        if !decision.allowed {
+            state.metrics.record_email_policy_blocked();
+            crate::alerts::notify_anomaly_with_metrics(
+                state.alerts.as_ref(),
+                Some(&state.metrics),
+                crate::security::AnomalyKind::BlockedEmailAttempt,
+                None,
+                Some(email),
+                None,
+                state.config.pii_log_mode,
+                state.config.audit_ip_mode,
+            );
+            return fail(
+                StatusCode::FORBIDDEN,
+                decision
+                    .block_reason
+                    .as_deref()
+                    .unwrap_or("email or domain blocked by policy"),
+            );
+        }
+    }
+
+    let Ok((user_id, jit_provisioned)) =
+        jit_find_or_provision(auth, pool, idp_id, ext_id, email, jit_enabled).await
+    else {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "user not found or JIT provisioning failed",
+        );
+    };
+
+    apply_mapped_roles(
+        pool,
+        auth.tenant_id(),
+        user_id,
+        default_role,
+        jit_provisioned,
+        mapping,
+        identity,
+    )
+    .await;
+
+    if state.config.enable_bots
+        && let Ok(Some(_)) =
+            crate::bots::auto_tag_user_if_bot(pool, auth.tenant_id(), user_id, email).await
+    {
+        state.metrics.record_bot_registration();
+        crate::alerts::notify_anomaly_with_metrics(
+            state.alerts.as_ref(),
+            Some(&state.metrics),
+            crate::security::AnomalyKind::BotAccountRegistered,
+            Some(user_id),
+            Some(email),
+            None,
+            state.config.pii_log_mode,
+            state.config.audit_ip_mode,
+        );
+    }
+
+    let Ok(issued) = auth.issue_session(user_id, Timestamp::now_utc()).await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "session issuance failed");
+    };
+
+    let cookie = auth.format_session_cookie(issued.token().expose());
+    let clear_sso_cookie = format_sso_state_cookie("", state.config.cookie_secure, 0);
+    let mut resp = ok_json(json!({
+        "status": "authenticated",
+        "user_id": user_id.to_string(),
+        "email": email,
+        "jit_provisioned": jit_provisioned,
+        "mapped_roles": identity.mapped_vaelspire_roles,
+        "custom_attributes": identity.custom_attributes,
+    }));
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&clear_sso_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1550,16 +2672,74 @@ pub(crate) async fn sso_callback(
     } else {
         query_params(&request)
     };
+    let Ok(pool) = dbapi.default_pool() else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable");
+    };
+
+    if let (Ok(tid), Ok(ip)) = (id_param(auth.tenant_id()), id_param(iid))
+        && let Ok(prow) = fetch_one(
+            &*pool,
+            "SELECT protocol FROM vs_org_idp WHERE tenant_id = ? AND id = ? LIMIT 1",
+            &[tid, ip],
+        )
+        .await
+    {
+        match prow.read::<String>("protocol").unwrap_or_default().as_str() {
+            "saml" => {
+                return crate::saml_sp::handle_saml_acs(
+                    &state,
+                    &auth,
+                    &*pool,
+                    iid,
+                    &req_headers,
+                    &params,
+                )
+                .await;
+            }
+            "wsfed" => {
+                return crate::wsfed::handle_wsfed_callback(
+                    &state,
+                    &auth,
+                    &*pool,
+                    iid,
+                    &req_headers,
+                    &params,
+                )
+                .await;
+            }
+            "jwt" => {
+                return crate::jwt_idp::handle_jwt_callback(
+                    &state,
+                    &auth,
+                    &*pool,
+                    iid,
+                    &req_headers,
+                    &params,
+                )
+                .await;
+            }
+            "oauth2" | "github" | "x" => {
+                return crate::oauth2_idp::handle_oauth2_callback(
+                    &state,
+                    &auth,
+                    &*pool,
+                    iid,
+                    &req_headers,
+                    &params,
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+
     let (code, pending) =
         match verify_sso_callback_params(&state, auth.tenant_id(), iid, &req_headers, &params) {
             Ok(v) => v,
             Err(resp) => return resp,
         };
 
-    let Ok(pool) = dbapi.default_pool() else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable");
-    };
-    let (client_id, client_secret, jit_enabled) =
+    let (client_id, client_secret, jit_enabled, default_role, mapping) =
         match load_org_idp_credentials(&*pool, auth.tenant_id(), iid, &state.config.digest_key)
             .await
         {
@@ -1568,13 +2748,14 @@ pub(crate) async fn sso_callback(
         };
     let redirect_uri = sso_callback_url(&state, iid);
 
-    let verified_claims = match exchange_sso_code(
+    let identity = match exchange_sso_code(
         &state,
         &pending,
         &code,
         &redirect_uri,
         &client_id,
         &client_secret,
+        &mapping,
     )
     .await
     {
@@ -1582,113 +2763,24 @@ pub(crate) async fn sso_callback(
         Err(resp) => return resp,
     };
 
-    let policy = load_org_policy(&*pool, auth.tenant_id()).await;
-    let verified_domains = load_verified_domains(&*pool, auth.tenant_id()).await;
-    if let Err(reason) = validate_email_against_policy(
-        &verified_claims.email,
-        policy.email_policy,
-        &verified_domains,
-    ) {
-        return fail(StatusCode::FORBIDDEN, reason);
-    }
-    if state.config.enable_bots {
-        let decision = crate::bots::evaluate_email_access(
-            &*pool,
-            auth.tenant_id(),
-            &verified_claims.email,
-            false,
-        )
-        .await;
-        if !decision.allowed {
-            state.metrics.record_email_policy_blocked();
-            crate::alerts::notify_anomaly_with_metrics(
-                state.alerts.as_ref(),
-                Some(&state.metrics),
-                crate::security::AnomalyKind::BlockedEmailAttempt,
-                None,
-                Some(&verified_claims.email),
-                None,
-                state.config.pii_log_mode,
-                state.config.audit_ip_mode,
-            );
-            return fail(
-                StatusCode::FORBIDDEN,
-                decision
-                    .block_reason
-                    .as_deref()
-                    .unwrap_or("email or domain blocked by policy"),
-            );
-        }
-    }
-
-    let Ok((user_id, jit_provisioned)) = jit_find_or_provision(
+    complete_sso_login(
+        &state,
         &auth,
         &*pool,
         iid,
-        &verified_claims.sub,
-        &verified_claims.email,
         jit_enabled,
+        &default_role,
+        &mapping,
+        &identity,
     )
     .await
-    else {
-        return fail(
-            StatusCode::FORBIDDEN,
-            "user not found or JIT provisioning failed",
-        );
-    };
-    if state.config.enable_bots
-        && let Ok(Some(_)) = crate::bots::auto_tag_user_if_bot(
-            &*pool,
-            auth.tenant_id(),
-            user_id,
-            &verified_claims.email,
-        )
-        .await
-    {
-        state.metrics.record_bot_registration();
-        crate::alerts::notify_anomaly_with_metrics(
-            state.alerts.as_ref(),
-            Some(&state.metrics),
-            crate::security::AnomalyKind::BotAccountRegistered,
-            Some(user_id),
-            Some(&verified_claims.email),
-            None,
-            state.config.pii_log_mode,
-            state.config.audit_ip_mode,
-        );
-    }
-
-    let Ok(issued) = auth.issue_session(user_id, Timestamp::now_utc()).await else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "session issuance failed");
-    };
-
-    let cookie = auth.format_session_cookie(issued.token().expose());
-    let clear_sso_cookie = format_sso_state_cookie("", state.config.cookie_secure, 0);
-    let mut resp = ok_json(json!({
-        "status": "authenticated",
-        "user_id": user_id.to_string(),
-        "email": verified_claims.email,
-        "jit_provisioned": jit_provisioned,
-    }));
-    if let Ok(hv) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().append(header::SET_COOKIE, hv);
-    }
-    if let Ok(hv) = HeaderValue::from_str(&clear_sso_cookie) {
-        resp.headers_mut().append(header::SET_COOKIE, hv);
-    }
-    resp
-}
-
-struct VerifiedSsoClaims {
-    sub: String,
-    email: String,
 }
 
 async fn fetch_userinfo_claims(
     state: &VaelspireState,
     userinfo_endpoint: &str,
     access_token: &str,
-) -> Result<(String, Option<String>, bool), Response> {
+) -> Result<(String, serde_json::Value), Response> {
     if userinfo_endpoint.is_empty() {
         return Err(fail(
             StatusCode::FORBIDDEN,
@@ -1720,12 +2812,7 @@ async fn fetch_userinfo_claims(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| fail(StatusCode::BAD_GATEWAY, "upstream userinfo missing sub"))?;
-    let ui_email = ui_json["email"]
-        .as_str()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let ui_verified = ui_json["email_verified"].as_bool() == Some(true);
-    Ok((ui_sub, ui_email, ui_verified))
+    Ok((ui_sub, ui_json))
 }
 
 async fn post_sso_token_exchange(
@@ -1789,14 +2876,14 @@ async fn exchange_sso_code(
     redirect_uri: &str,
     client_id: &str,
     client_secret: &str,
-) -> Result<VerifiedSsoClaims, Response> {
+    mapping: &AttributeMapping,
+) -> Result<ResolvedIdentity, Response> {
     let tok_json =
         post_sso_token_exchange(state, pending, code, redirect_uri, client_id, client_secret)
             .await?;
 
-    let mut verified_sub: Option<String> = None;
-    let mut verified_email: Option<String> = None;
-    let mut email_verified = false;
+    let mut tok_sub: Option<String> = None;
+    let mut id_tok_json: serde_json::Value = json!({});
 
     if let Some(id_token) = tok_json["id_token"].as_str().filter(|s| !s.is_empty()) {
         let jwks_uri = pending.jwks_uri.as_deref().ok_or_else(|| {
@@ -1806,64 +2893,82 @@ async fn exchange_sso_code(
             )
         })?;
         validate_upstream_endpoint(jwks_uri, &state.config, "jwks_uri").await?;
-        let claims = verify_upstream_id_token(
+        let payload = verify_upstream_id_token(
             &state.http_client,
             jwks_uri,
             id_token,
             &pending.issuer_url,
             client_id,
             &pending.nonce,
+            &pending.allowed_tenant_ids,
         )
         .await?;
-        verified_sub = Some(claims.sub);
-        email_verified = claims.email_verified;
-        verified_email = claims.email;
+        tok_sub = payload["sub"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        id_tok_json = payload;
     }
 
-    if !email_verified || verified_email.is_none() || verified_sub.is_none() {
-        let access_token = tok_json["access_token"].as_str().ok_or_else(|| {
-            fail(
-                StatusCode::BAD_GATEWAY,
-                "upstream token response missing access_token",
-            )
-        })?;
-        let (ui_sub, ui_email, ui_verified) =
-            fetch_userinfo_claims(state, &pending.userinfo_endpoint, access_token).await?;
-        if let Some(ref tok_sub) = verified_sub
-            && tok_sub != &ui_sub
+    let pre_resolved = resolve_from_json_claims(mapping, &id_tok_json, None);
+    let mut ui_json_opt: Option<serde_json::Value> = None;
+
+    if !pre_resolved.email_verified
+        || pre_resolved.email.is_none()
+        || pre_resolved.external_id.is_none()
+    {
+        if !pending.userinfo_endpoint.is_empty()
+            && let Some(access_token) = tok_json["access_token"].as_str().filter(|s| !s.is_empty())
         {
+            let (ui_sub, ui_json) =
+                fetch_userinfo_claims(state, &pending.userinfo_endpoint, access_token).await?;
+            if let Some(ref sub_val) = tok_sub
+                && sub_val != &ui_sub
+            {
+                return Err(fail(
+                    StatusCode::FORBIDDEN,
+                    "upstream id_token and userinfo subject mismatch",
+                ));
+            }
+            if tok_sub.is_none() {
+                tok_sub = Some(ui_sub);
+            }
+            ui_json_opt = Some(ui_json);
+        } else if !pre_resolved.email_verified || pre_resolved.email.is_none() {
+            let _ = tok_json["access_token"].as_str().ok_or_else(|| {
+                fail(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream token response missing access_token",
+                )
+            })?;
             return Err(fail(
                 StatusCode::FORBIDDEN,
-                "upstream id_token and userinfo subject mismatch",
+                "upstream identity missing verified email",
             ));
         }
-        verified_sub = verified_sub.or(Some(ui_sub));
-        email_verified |= ui_verified;
-        verified_email = verified_email.or(ui_email);
     }
 
-    if !email_verified {
+    let mut resolved = resolve_from_json_claims(mapping, &id_tok_json, ui_json_opt.as_ref());
+    if resolved.external_id.is_none() {
+        resolved.external_id = tok_sub;
+    }
+    if !resolved.email_verified {
         return Err(fail(
             StatusCode::FORBIDDEN,
             "upstream identity email is not verified",
         ));
     }
-    let Some(sub) = verified_sub.filter(|s| !s.is_empty()) else {
+    if resolved.external_id.as_deref().is_none_or(str::is_empty) {
         return Err(fail(StatusCode::BAD_GATEWAY, "upstream missing subject"));
-    };
-    let Some(email) = verified_email.filter(|s| !s.is_empty()) else {
+    }
+    if resolved.email.as_deref().is_none_or(str::is_empty) {
         return Err(fail(
             StatusCode::BAD_GATEWAY,
             "upstream missing email claim",
         ));
-    };
-    Ok(VerifiedSsoClaims { sub, email })
-}
-
-struct IdTokenClaims {
-    sub: String,
-    email: Option<String>,
-    email_verified: bool,
+    }
+    Ok(resolved)
 }
 
 fn validate_id_token_claims(
@@ -1871,11 +2976,43 @@ fn validate_id_token_claims(
     expected_issuer: &str,
     client_id: &str,
     expected_nonce: &str,
-) -> Result<IdTokenClaims, Response> {
+    allowed_tenant_ids: &[String],
+) -> Result<(), Response> {
+    let tid_claim = payload["tid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !allowed_tenant_ids.is_empty() {
+        let Some(tid_val) = tid_claim else {
+            return Err(fail(StatusCode::FORBIDDEN, "id_token missing tid claim"));
+        };
+        if !allowed_tenant_ids
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(tid_val))
+        {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                "Microsoft Entra tenant id is not allowed",
+            ));
+        }
+    }
+
+    let resolved_expected_issuer = if expected_issuer.contains("{tenantid}") {
+        let Some(tid_val) = tid_claim else {
+            return Err(fail(
+                StatusCode::UNAUTHORIZED,
+                "id_token missing tid claim for multi-tenant issuer",
+            ));
+        };
+        expected_issuer.replace("{tenantid}", tid_val)
+    } else {
+        expected_issuer.to_owned()
+    };
+
     let iss = payload["iss"]
         .as_str()
         .map_or("", |s| s.trim().trim_end_matches('/'));
-    if iss.is_empty() || iss != expected_issuer.trim().trim_end_matches('/') {
+    if iss.is_empty() || iss != resolved_expected_issuer.trim().trim_end_matches('/') {
         return Err(fail(StatusCode::UNAUTHORIZED, "id_token issuer mismatch"));
     }
     let aud_ok = match &payload["aud"] {
@@ -1908,22 +3045,12 @@ fn validate_id_token_claims(
     {
         return Err(fail(StatusCode::UNAUTHORIZED, "id_token nonce mismatch"));
     }
-    let sub = payload["sub"]
+    payload["sub"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
         .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "id_token missing sub"))?;
-    let email = payload["email"]
-        .as_str()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let email_verified = payload["email_verified"].as_bool() == Some(true);
-    Ok(IdTokenClaims {
-        sub,
-        email,
-        email_verified,
-    })
+    Ok(())
 }
 
 async fn verify_upstream_id_token(
@@ -1933,7 +3060,8 @@ async fn verify_upstream_id_token(
     expected_issuer: &str,
     client_id: &str,
     expected_nonce: &str,
-) -> Result<IdTokenClaims, Response> {
+    allowed_tenant_ids: &[String],
+) -> Result<serde_json::Value, Response> {
     let mut parts = id_token.split('.');
     let (Some(h_b64), Some(p_b64), Some(s_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -1995,7 +3123,13 @@ async fn verify_upstream_id_token(
     let verified_sig = keys.iter().any(|jwk| {
         kid.is_none_or(|req_kid| jwk["kid"].as_str() == Some(req_kid))
             && jwk["use"].as_str().is_none_or(|u| u == "sig")
-            && verify_jwk_signature(alg, jwk, signing_input.as_bytes(), &sig_bytes)
+            && crate::agent_oauth::verify_jwk_raw_signature(
+                alg,
+                jwk,
+                signing_input.as_bytes(),
+                &sig_bytes,
+            )
+            .is_ok()
     });
     if !verified_sig {
         return Err(fail(
@@ -2004,98 +3138,17 @@ async fn verify_upstream_id_token(
         ));
     }
 
-    validate_id_token_claims(&payload, expected_issuer, client_id, expected_nonce)
+    validate_id_token_claims(
+        &payload,
+        expected_issuer,
+        client_id,
+        expected_nonce,
+        allowed_tenant_ids,
+    )?;
+    Ok(payload)
 }
 
-fn verify_jwk_signature(
-    alg: &str,
-    jwk: &serde_json::Value,
-    signing_input: &[u8],
-    sig: &[u8],
-) -> bool {
-    match (alg, jwk["kty"].as_str()) {
-        ("EdDSA", Some("OKP")) if jwk["crv"].as_str() == Some("Ed25519") => {
-            let Some(x_b64) = jwk["x"].as_str() else {
-                return false;
-            };
-            let Ok(x) = URL_SAFE_NO_PAD.decode(x_b64.as_bytes()) else {
-                return false;
-            };
-            let Ok(pk_bytes): Result<[u8; 32], _> = x.try_into() else {
-                return false;
-            };
-            let Ok(sig_bytes): Result<[u8; 64], _> = sig.try_into() else {
-                return false;
-            };
-            let Ok(vk) = VerifyingKey::from_bytes(&pk_bytes) else {
-                return false;
-            };
-            vk.verify_strict(signing_input, &EdSignature::from_bytes(&sig_bytes))
-                .is_ok()
-        }
-        ("RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512", Some("RSA")) => {
-            let (Some(n_b64), Some(e_b64)) = (jwk["n"].as_str(), jwk["e"].as_str()) else {
-                return false;
-            };
-            let (Ok(n), Ok(e)) = (
-                URL_SAFE_NO_PAD.decode(n_b64.as_bytes()),
-                URL_SAFE_NO_PAD.decode(e_b64.as_bytes()),
-            ) else {
-                return false;
-            };
-            let der = crate::agent_oauth::encode_rsa_spki_pkcs1_der(&n, &e);
-            let rsa_alg = match alg {
-                "RS256" => &RSA_PKCS1_2048_8192_SHA256,
-                "RS384" => &RSA_PKCS1_2048_8192_SHA384,
-                "RS512" => &RSA_PKCS1_2048_8192_SHA512,
-                "PS256" => &RSA_PSS_2048_8192_SHA256,
-                "PS384" => &RSA_PSS_2048_8192_SHA384,
-                "PS512" => &RSA_PSS_2048_8192_SHA512,
-                _ => return false,
-            };
-            UnparsedPublicKey::new(rsa_alg, &der)
-                .verify(signing_input, sig)
-                .is_ok()
-        }
-        ("ES256", Some("EC")) if jwk["crv"].as_str() == Some("P-256") => {
-            verify_ec_uncompressed(signing_input, sig, jwk, 32, &ECDSA_P256_SHA256_FIXED)
-        }
-        ("ES384", Some("EC")) if jwk["crv"].as_str() == Some("P-384") => {
-            verify_ec_uncompressed(signing_input, sig, jwk, 48, &ECDSA_P384_SHA384_FIXED)
-        }
-        _ => false,
-    }
-}
-
-fn verify_ec_uncompressed(
-    signing_input: &[u8],
-    sig: &[u8],
-    jwk: &serde_json::Value,
-    coord_len: usize,
-    alg: &'static dyn ring::signature::VerificationAlgorithm,
-) -> bool {
-    let (Some(x_b64), Some(y_b64)) = (jwk["x"].as_str(), jwk["y"].as_str()) else {
-        return false;
-    };
-    let (Ok(x), Ok(y)) = (
-        URL_SAFE_NO_PAD.decode(x_b64.as_bytes()),
-        URL_SAFE_NO_PAD.decode(y_b64.as_bytes()),
-    ) else {
-        return false;
-    };
-    if x.len() != coord_len || y.len() != coord_len {
-        return false;
-    }
-    let mut point = Vec::with_capacity(1 + coord_len * 2);
-    point.push(0x04);
-    point.extend_from_slice(&x);
-    point.extend_from_slice(&y);
-    UnparsedPublicKey::new(alg, &point)
-        .verify(signing_input, sig)
-        .is_ok()
-}
-
-fn sso_callback_url(state: &VaelspireState, idp_id: Id) -> String {
+pub(crate) fn sso_callback_url(state: &VaelspireState, idp_id: Id) -> String {
     let callback_rel = crate::config::join_route_path(
         &state.config.routes.api_prefix,
         &format!("/auth/sso/{idp_id}/callback"),
@@ -2106,7 +3159,7 @@ fn sso_callback_url(state: &VaelspireState, idp_id: Id) -> String {
     )
 }
 
-fn generate_sso_pkce() -> Result<(String, String, String, String), ()> {
+pub(crate) fn generate_sso_pkce() -> Result<(String, String, String, String), ()> {
     let (mut state_bytes, mut nonce_bytes, mut verifier_bytes) =
         ([0_u8; 24], [0_u8; 24], [0_u8; 32]);
     getrandom::fill(&mut state_bytes).map_err(|_| ())?;

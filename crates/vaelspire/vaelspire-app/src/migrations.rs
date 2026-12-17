@@ -55,6 +55,33 @@ WHERE parent_object_id = OBJECT_ID(N'dbo.vs_proxy_app') AND COL_NAME(parent_obje
 IF LEN(@sql) > 0 EXEC sp_executesql @sql;
 ALTER TABLE [dbo].[vs_proxy_app] DROP COLUMN [allow_bots];";
 
+const OIDC_V2_DOWN_SQLITE: &str =
+    "ALTER TABLE \"vs_oidc_client\" DROP COLUMN \"backchannel_logout_uri\";";
+
+const OIDC_V2_DOWN_MSSQL: &str = "\
+DECLARE @sql NVARCHAR(MAX) = N'';
+SELECT @sql += N'ALTER TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(parent_object_id)) + N'.' + QUOTENAME(OBJECT_NAME(parent_object_id)) + N' DROP CONSTRAINT ' + QUOTENAME(name) + N';'
+FROM sys.default_constraints
+WHERE parent_object_id = OBJECT_ID(N'dbo.vs_oidc_client') AND COL_NAME(parent_object_id, parent_column_id) = N'backchannel_logout_uri';
+IF LEN(@sql) > 0 EXEC sp_executesql @sql;
+ALTER TABLE [dbo].[vs_oidc_client] DROP COLUMN [backchannel_logout_uri];";
+
+const RBAC_V3_DOWN_SQLITE: &str = "\
+DROP TABLE IF EXISTS \"vs_app_registry\";
+ALTER TABLE \"vs_app_role\" DROP COLUMN \"managed_by_app\";
+ALTER TABLE \"vs_app_permission\" DROP COLUMN \"managed_by_app\";";
+
+const RBAC_V3_DOWN_MSSQL: &str = "\
+IF OBJECT_ID(N'dbo.vs_app_registry', N'U') IS NOT NULL DROP TABLE [dbo].[vs_app_registry];
+DECLARE @sql NVARCHAR(MAX) = N'';
+SELECT @sql += N'ALTER TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(parent_object_id)) + N'.' + QUOTENAME(OBJECT_NAME(parent_object_id)) + N' DROP CONSTRAINT ' + QUOTENAME(name) + N';'
+FROM sys.default_constraints
+WHERE (parent_object_id = OBJECT_ID(N'dbo.vs_app_role') AND COL_NAME(parent_object_id, parent_column_id) = N'managed_by_app')
+   OR (parent_object_id = OBJECT_ID(N'dbo.vs_app_permission') AND COL_NAME(parent_object_id, parent_column_id) = N'managed_by_app');
+IF LEN(@sql) > 0 EXEC sp_executesql @sql;
+ALTER TABLE [dbo].[vs_app_role] DROP COLUMN [managed_by_app];
+ALTER TABLE [dbo].[vs_app_permission] DROP COLUMN [managed_by_app];";
+
 fn tbl(dialect: Dialect, name: &str) -> String {
     match dialect {
         Dialect::Postgres => format!("public.{name}"),
@@ -109,7 +136,25 @@ fn define_oidc_client(t: &mut Blueprint) {
     ts_col(t, "created_at");
 }
 
-fn add_rbac_tables(b: SchemaBuilder, dialect: Dialect, if_not_exists: bool) -> SchemaBuilder {
+fn define_app_registry(t: &mut Blueprint) {
+    id_col(t, "tenant_id");
+    t.string("app_id");
+    t.string("display_name").default("");
+    t.string("description").length(1024).default("");
+    t.string("launch_url").length(512).default("");
+    t.big_integer("permissions_managed_by_app").default(0);
+    t.big_integer("roles_managed_by_app").default(0);
+    ts_col(t, "last_synced_at").nullable();
+    ts_col(t, "updated_at");
+    t.primary(["tenant_id", "app_id"]);
+}
+
+fn add_rbac_tables(
+    b: SchemaBuilder,
+    dialect: Dialect,
+    if_not_exists: bool,
+    include_v3: bool,
+) -> SchemaBuilder {
     let role_ref = tbl(dialect, "vs_app_role");
     let perm_ref = tbl(dialect, "vs_app_permission");
     let group_ref = tbl(dialect, "vs_group");
@@ -120,6 +165,9 @@ fn add_rbac_tables(b: SchemaBuilder, dialect: Dialect, if_not_exists: bool) -> S
         t.string("app_id").nullable();
         t.string("name");
         t.string("description").length(1024).default("");
+        if include_v3 {
+            t.big_integer("managed_by_app").default(0);
+        }
         ts_col(t, "created_at");
         index_opts(
             t.unique(["tenant_id", "app_id", "name"])
@@ -134,6 +182,9 @@ fn add_rbac_tables(b: SchemaBuilder, dialect: Dialect, if_not_exists: bool) -> S
         t.string("app_id").nullable();
         t.string("name");
         t.string("description").length(1024).default("");
+        if include_v3 {
+            t.big_integer("managed_by_app").default(0);
+        }
         ts_col(t, "created_at");
         index_opts(
             t.unique(["tenant_id", "app_id", "name"])
@@ -178,7 +229,7 @@ fn add_rbac_tables(b: SchemaBuilder, dialect: Dialect, if_not_exists: bool) -> S
         id_col(t, "user_id");
         t.primary(["group_id", "user_id"]);
     });
-    add_table(b, dialect, "vs_group_role", if_not_exists, |t| {
+    let b = add_table(b, dialect, "vs_group_role", if_not_exists, |t| {
         id_col(t, "group_id")
             .references(group_ref)
             .cascade_on_delete();
@@ -186,7 +237,18 @@ fn add_rbac_tables(b: SchemaBuilder, dialect: Dialect, if_not_exists: bool) -> S
             .references(role_ref)
             .cascade_on_delete();
         t.primary(["group_id", "role_id"]);
-    })
+    });
+    if include_v3 {
+        add_table(
+            b,
+            dialect,
+            "vs_app_registry",
+            if_not_exists,
+            define_app_registry,
+        )
+    } else {
+        b
+    }
 }
 
 fn add_rbac_v2_indexes(b: SchemaBuilder, dialect: Dialect) -> SchemaBuilder {
@@ -283,6 +345,115 @@ fn add_org_v2_changes(b: SchemaBuilder, dialect: Dialect) -> SchemaBuilder {
     })
     .create(tbl(dialect, "vs_user_identity"), |t| {
         define_user_identity(t, dialect, false);
+    })
+}
+
+fn define_org_branding(t: &mut Blueprint) {
+    id_col(t, "tenant_id").primary();
+    t.string("brand_name").length(128).default("");
+    t.string("tagline").length(256).default("");
+    t.string("logo_url").length(512).default("");
+    t.string("favicon_url").length(512).default("");
+    t.string("background_color").length(32).default("");
+    t.string("surface_color").length(32).default("");
+    t.string("accent_color").length(32).default("");
+    t.string("button_color").length(32).default("");
+    t.string("button_text_color").length(32).default("");
+    t.string("text_color").length(32).default("");
+    t.string("layout").length(32).default("centered");
+    t.string("welcome_banner").length(512).default("");
+    t.string("footer_text").length(256).default("");
+    t.string("privacy_url").length(512).default("");
+    t.string("terms_url").length(512).default("");
+    t.string("support_url").length(512).default("");
+    t.text("custom_css_vars_json").default("{}");
+    t.text("login_methods_json").default("{}");
+    ts_col(t, "updated_at");
+}
+
+fn define_mail_provider(t: &mut Blueprint, dialect: Dialect, if_not_exists: bool) {
+    id_col(t, "id").primary();
+    id_col(t, "tenant_id");
+    t.string("name").length(128);
+    t.string("kind").length(32);
+    t.string("from_email").length(255);
+    t.string("from_name").length(128).default("");
+    t.string("reply_to").length(255).default("");
+    t.text("config_json").default("{}");
+    t.text("secret_enc").default("");
+    t.big_integer("is_default").default(0);
+    t.big_integer("enabled").default(1);
+    t.string("last_test_status").length(32).default("");
+    ts_col(t, "last_test_at").nullable();
+    ts_col(t, "created_at");
+    ts_col(t, "updated_at");
+    index_opts(
+        t.index(["tenant_id", "is_default", "enabled"])
+            .name("idx_vs_mail_provider_tenant"),
+        dialect,
+        if_not_exists,
+    );
+}
+
+/// Conditional migration module fingerprint for SAML X.509 certificates, `IdP` federation profiles,
+/// and flexible attribute/claim mappings.
+pub const FEDERATION_MODULE: &str = "vaelspire/federation/v1";
+
+fn define_saml_cert(t: &mut Blueprint, dialect: Dialect, if_not_exists: bool) {
+    id_col(t, "id").primary();
+    id_col(t, "tenant_id");
+    t.string("name").length(128);
+    t.string("algorithm").length(32);
+    t.text("cert_pem");
+    t.text("private_key_enc").default("");
+    t.string("fingerprint_sha256").length(128);
+    t.string("subject").length(512).default("");
+    ts_col(t, "not_before");
+    ts_col(t, "not_after");
+    t.big_integer("is_active").default(0);
+    ts_col(t, "created_at");
+    index_opts(
+        t.index(["tenant_id", "is_active"])
+            .name("idx_vs_saml_cert_tenant"),
+        dialect,
+        if_not_exists,
+    );
+}
+
+fn define_idp_federation(t: &mut Blueprint, dialect: Dialect, if_not_exists: bool) {
+    id_col(t, "idp_id").primary();
+    id_col(t, "tenant_id");
+    t.text("attribute_mapping_json").default("{}");
+    t.text("protocol_config_json").default("{}");
+    t.text("idp_cert_pem").default("");
+    ts_col(t, "updated_at");
+    index_opts(
+        t.index(["tenant_id"]).name("idx_vs_idp_federation_tenant"),
+        dialect,
+        if_not_exists,
+    );
+}
+
+fn define_saml_sp_profile(t: &mut Blueprint) {
+    id_col(t, "sp_id").primary();
+    id_col(t, "tenant_id");
+    t.string("name_id_format")
+        .length(255)
+        .default("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress");
+    t.text("attribute_mapping_json").default("{}");
+    t.text("cert_pem").default("");
+    ts_col(t, "updated_at");
+}
+
+fn add_federation_tables(b: SchemaBuilder, dialect: Dialect, if_not_exists: bool) -> SchemaBuilder {
+    let b = add_table(b, dialect, "vs_saml_cert", if_not_exists, |t| {
+        define_saml_cert(t, dialect, if_not_exists);
+    });
+    let b = add_table(b, dialect, "vs_idp_federation", if_not_exists, |t| {
+        define_idp_federation(t, dialect, if_not_exists);
+    });
+    add_table(b, dialect, "vs_saml_sp_profile", if_not_exists, |t| {
+        define_saml_sp_profile(t);
     })
 }
 
@@ -494,41 +665,6 @@ fn add_bots_v2_changes(b: SchemaBuilder, dialect: Dialect) -> SchemaBuilder {
     })
 }
 
-/// Builds a combined idempotent [`SchemaPlan`] (`IF NOT EXISTS`) for all enabled `vs_*` modules.
-#[must_use]
-pub(crate) fn extended_schema_plan(dialect: Dialect, cfg: &VaelspireBootstrapConfig) -> SchemaPlan {
-    let mut b = SchemaBuilder::new();
-    if cfg.enable_oidc {
-        b = add_table(b, dialect, "vs_oidc_client", true, define_oidc_client);
-    }
-    if cfg.enable_roles {
-        b = add_rbac_tables(b, dialect, true);
-    }
-    if cfg.enable_org_portal {
-        b = add_org_v1_tables(b, dialect, true);
-        b = add_table(b, dialect, "vs_user_identity", true, |t| {
-            define_user_identity(t, dialect, true);
-        });
-    }
-    if cfg.enable_proxy_apps {
-        b = add_table(b, dialect, "vs_proxy_app", true, |t| {
-            define_proxy_app(t, dialect, true, true);
-        });
-    }
-    if cfg.enable_saml {
-        b = add_table(b, dialect, "vs_saml_sp", true, |t| {
-            define_saml_sp(t, dialect, true);
-        });
-    }
-    if cfg.enable_bots {
-        b = add_bots_v1_tables(b, dialect, true, true);
-        b = add_table(b, dialect, "vs_revoked_token", true, |t| {
-            define_revoked_token(t, dialect, true);
-        });
-    }
-    b.build()
-}
-
 fn compile_module(
     name: &str,
     fingerprint: &str,
@@ -548,21 +684,67 @@ fn compile_module(
     Ok(module)
 }
 
+fn oidc_schema_migrations(dialect: Dialect) -> SchemaMigrations {
+    let v2 = SchemaMigration::new(2, "vaelspire_oidc_backchannel_logout", |b| {
+        b.table(tbl(dialect, "vs_oidc_client"), |t| {
+            t.string("backchannel_logout_uri").length(1024).default("");
+        })
+    });
+    let v2 = match dialect {
+        Dialect::Sqlite | Dialect::LibSql => v2.with_down_sql(OIDC_V2_DOWN_SQLITE),
+        Dialect::Mssql => v2.with_down_sql(OIDC_V2_DOWN_MSSQL),
+        _ => v2,
+    };
+    SchemaMigrations::new()
+        .migration(1, "vaelspire_oidc", |b| {
+            add_table(b, dialect, "vs_oidc_client", false, define_oidc_client)
+        })
+        .push(v2)
+}
+
 fn oidc_module(cfg: &VaelspireBootstrapConfig) -> Result<MigrationModule, MigrationRegistryError> {
     compile_module(
         "vaelspire_oidc",
         "vaelspire/oidc/v1",
         cfg.enable_oidc,
         &["vs_oidc_client"],
-        |dialect| {
-            SchemaMigrations::new().migration(1, "vaelspire_oidc", |b| {
-                add_table(b, dialect, "vs_oidc_client", false, define_oidc_client)
-            })
-        },
+        oidc_schema_migrations,
     )
 }
 
+fn add_rbac_v3_changes(b: SchemaBuilder, dialect: Dialect) -> SchemaBuilder {
+    b.table(tbl(dialect, "vs_app_role"), |t| {
+        t.big_integer("managed_by_app").default(0);
+    })
+    .table(tbl(dialect, "vs_app_permission"), |t| {
+        t.big_integer("managed_by_app").default(0);
+    })
+    .create(tbl(dialect, "vs_app_registry"), define_app_registry)
+}
+
+fn rbac_schema_migrations(dialect: Dialect) -> SchemaMigrations {
+    let v3 = SchemaMigration::new(3, "vaelspire_rbac_app_sync", |b| {
+        add_rbac_v3_changes(b, dialect)
+    });
+    let v3 = match dialect {
+        Dialect::Sqlite | Dialect::LibSql => v3.with_down_sql(RBAC_V3_DOWN_SQLITE),
+        Dialect::Mssql => v3.with_down_sql(RBAC_V3_DOWN_MSSQL),
+        _ => v3,
+    };
+    SchemaMigrations::new()
+        .migration(1, "vaelspire_rbac", |b| {
+            add_rbac_tables(b, dialect, false, false)
+        })
+        .migration(2, "vaelspire_rbac_indexes", |b| {
+            add_rbac_v2_indexes(b, dialect)
+        })
+        .push(v3)
+}
+
 fn rbac_module(cfg: &VaelspireBootstrapConfig) -> Result<MigrationModule, MigrationRegistryError> {
+    // `neotales-migration-*` requires the module binding fingerprint to remain immutable
+    // (`history.binding_fingerprint == fp`), so additive migrations (e.g., v3 app RBAC sync)
+    // keep `"vaelspire/rbac/v2"` so existing databases apply v3 cleanly without mismatch errors.
     compile_module(
         "vaelspire_rbac",
         "vaelspire/rbac/v2",
@@ -575,14 +757,9 @@ fn rbac_module(cfg: &VaelspireBootstrapConfig) -> Result<MigrationModule, Migrat
             "vs_group",
             "vs_group_member",
             "vs_group_role",
+            "vs_app_registry",
         ],
-        |dialect| {
-            SchemaMigrations::new()
-                .migration(1, "vaelspire_rbac", |b| add_rbac_tables(b, dialect, false))
-                .migration(2, "vaelspire_rbac_indexes", |b| {
-                    add_rbac_v2_indexes(b, dialect)
-                })
-        },
+        rbac_schema_migrations,
     )
 }
 
@@ -692,6 +869,52 @@ fn bots_module(cfg: &VaelspireBootstrapConfig) -> Result<MigrationModule, Migrat
     )
 }
 
+fn branding_module() -> Result<MigrationModule, MigrationRegistryError> {
+    compile_module(
+        "vaelspire_branding",
+        "vaelspire/branding/v1",
+        true,
+        &["vs_org_branding"],
+        |dialect| {
+            SchemaMigrations::new().migration(1, "vaelspire_branding", |b| {
+                add_table(b, dialect, "vs_org_branding", false, define_org_branding)
+            })
+        },
+    )
+}
+
+fn mail_module() -> Result<MigrationModule, MigrationRegistryError> {
+    compile_module(
+        "vaelspire_mail",
+        "vaelspire/mail/v1",
+        true,
+        &["vs_mail_provider"],
+        |dialect| {
+            SchemaMigrations::new().migration(1, "vaelspire_mail", |b| {
+                add_table(b, dialect, "vs_mail_provider", false, |t| {
+                    define_mail_provider(t, dialect, false);
+                })
+            })
+        },
+    )
+}
+
+fn federation_module(
+    cfg: &VaelspireBootstrapConfig,
+) -> Result<MigrationModule, MigrationRegistryError> {
+    compile_module(
+        "vaelspire_federation",
+        FEDERATION_MODULE,
+        cfg.enable_org_portal || cfg.enable_saml,
+        &["vs_saml_cert", "vs_idp_federation", "vs_saml_sp_profile"],
+        |dialect| {
+            SchemaMigrations::new().migration(1, "vaelspire_federation", |b| {
+                add_federation_tables(b, dialect, false)
+            })
+        },
+    )
+}
+
 #[cfg(test)]
 fn module_compiled_migrations(
     cfg: &VaelspireBootstrapConfig,
@@ -699,22 +922,10 @@ fn module_compiled_migrations(
 ) -> Vec<(&'static str, Migrations)> {
     let mut specs: Vec<(&'static str, SchemaMigrations)> = Vec::new();
     if cfg.enable_oidc {
-        specs.push((
-            "vaelspire_oidc",
-            SchemaMigrations::new().migration(1, "vaelspire_oidc", |b| {
-                add_table(b, dialect, "vs_oidc_client", false, define_oidc_client)
-            }),
-        ));
+        specs.push(("vaelspire_oidc", oidc_schema_migrations(dialect)));
     }
     if cfg.enable_roles {
-        specs.push((
-            "vaelspire_rbac",
-            SchemaMigrations::new()
-                .migration(1, "vaelspire_rbac", |b| add_rbac_tables(b, dialect, false))
-                .migration(2, "vaelspire_rbac_indexes", |b| {
-                    add_rbac_v2_indexes(b, dialect)
-                }),
-        ));
+        specs.push(("vaelspire_rbac", rbac_schema_migrations(dialect)));
     }
     if cfg.enable_org_portal {
         specs.push((
@@ -757,6 +968,28 @@ fn module_compiled_migrations(
                 .push(v2),
         ));
     }
+    specs.push((
+        "vaelspire_branding",
+        SchemaMigrations::new().migration(1, "vaelspire_branding", |b| {
+            add_table(b, dialect, "vs_org_branding", false, define_org_branding)
+        }),
+    ));
+    specs.push((
+        "vaelspire_mail",
+        SchemaMigrations::new().migration(1, "vaelspire_mail", |b| {
+            add_table(b, dialect, "vs_mail_provider", false, |t| {
+                define_mail_provider(t, dialect, false);
+            })
+        }),
+    ));
+    if cfg.enable_org_portal || cfg.enable_saml {
+        specs.push((
+            "vaelspire_federation",
+            SchemaMigrations::new().migration(1, "vaelspire_federation", |b| {
+                add_federation_tables(b, dialect, false)
+            }),
+        ));
+    }
     specs
         .into_iter()
         .map(|(name, sm)| (name, sm.compile(dialect).expect("compile schema")))
@@ -777,6 +1010,9 @@ pub fn vaelspire_migration_modules(
         proxy_module(cfg)?,
         saml_module(cfg)?,
         bots_module(cfg)?,
+        branding_module()?,
+        mail_module()?,
+        federation_module(cfg)?,
     ])
 }
 
@@ -807,7 +1043,7 @@ pub fn build_vaelspire_migration_registry(
 }
 
 /// Applies all enabled versioned `vaelspire_*` migrations onto `manager`'s default connection
-/// and configures SQLite safety PRAGMAs (`foreign_keys=ON`, `journal_mode=WAL`, `busy_timeout`).
+/// and configures SQLite safety PRAGMAs (`journal_mode=WAL`, `busy_timeout`, `synchronous=NORMAL`).
 ///
 /// # Errors
 /// Returns [`MigrationRegistryError`] if planning or applying migrations fails.
@@ -819,10 +1055,12 @@ pub async fn apply_vaelspire_migrations(
         && pool.dialect() == Some(Dialect::Sqlite)
     {
         let busy_ms = cfg.sqlite_busy_timeout_ms.clamp(500, 60_000);
-        let _ = crate::ext_store::exec(&*pool, "PRAGMA foreign_keys = ON", &[]).await;
-        let _ = crate::ext_store::exec(&*pool, "PRAGMA journal_mode = WAL", &[]).await;
+        // `journal_mode` and `busy_timeout` return a result row in SQLite; using `exec` triggers
+        // `ExecuteReturnedResults` and quarantines the pooled worker in `neotales-dbapi-sqlite` 0.1+.
+        let _ = crate::ext_store::fetch_all(&*pool, "PRAGMA journal_mode = WAL", &[]).await;
         let _ =
-            crate::ext_store::exec(&*pool, &format!("PRAGMA busy_timeout = {busy_ms}"), &[]).await;
+            crate::ext_store::fetch_all(&*pool, &format!("PRAGMA busy_timeout = {busy_ms}"), &[])
+                .await;
         let _ = crate::ext_store::exec(&*pool, "PRAGMA synchronous = NORMAL", &[]).await;
     }
     let registry = build_vaelspire_migration_registry(cfg)?;
@@ -867,6 +1105,8 @@ mod tests {
             report.applied_modules,
             vec![
                 "vaelspire_bots",
+                "vaelspire_branding",
+                "vaelspire_mail",
                 "vaelspire_oidc",
                 "vaelspire_proxy",
                 "vaelspire_rbac",
@@ -874,7 +1114,7 @@ mod tests {
         );
         assert_eq!(
             report.skipped_disabled,
-            vec!["vaelspire_org", "vaelspire_saml"]
+            vec!["vaelspire_federation", "vaelspire_org", "vaelspire_saml"]
         );
 
         let plan_after = registry.plan(&manager, None).await.expect("plan after");
@@ -942,8 +1182,8 @@ mod tests {
         cfg.enable_saml = true;
         cfg.enable_bots = true;
 
-        let modules = vaelspire_migration_modules(&cfg).expect("compile all 6 modules");
-        assert_eq!(modules.len(), 6);
+        let modules = vaelspire_migration_modules(&cfg).expect("compile all 9 modules");
+        assert_eq!(modules.len(), 9);
         for dialect in ALL_DIALECTS {
             for module in &modules {
                 assert!(
@@ -988,8 +1228,8 @@ mod tests {
             .expect("sqlite connection");
         let report = apply_vaelspire_migrations(&manager, &cfg)
             .await
-            .expect("apply all 6 modules up");
-        assert_eq!(report.applied_modules.len(), 6);
+            .expect("apply all 9 modules up");
+        assert_eq!(report.applied_modules.len(), 9);
         assert_eq!(report.skipped_disabled, Vec::<String>::new());
 
         let registry = build_vaelspire_migration_registry(&cfg).expect("build registry");
@@ -1012,5 +1252,91 @@ mod tests {
                 "module {name} should be Pending after full rollback"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rbac_v2_database_upgrades_cleanly_to_v3_with_preserved_checksums() {
+        let compiled_v3 = rbac_schema_migrations(Dialect::Sqlite)
+            .compile(Dialect::Sqlite)
+            .expect("compile sqlite rbac migrations");
+        let steps = compiled_v3.as_slice();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].version(), 1);
+        assert_eq!(
+            steps[0].checksum(),
+            "552c2a08d8b395a3f209ffb85a68f6216332dc3583ac069c43a3dd02eaddbee2"
+        );
+        assert_eq!(steps[1].version(), 2);
+        assert_eq!(
+            steps[1].checksum(),
+            "ef3375f440dbcd47a28c53cafa2f999bb1b7bbaeb12d53796cd38c0ef6d648d9"
+        );
+
+        let manager = DbapiManager::connect(&DbapiConfig::sqlite_memory())
+            .await
+            .expect("sqlite memory connection");
+
+        let v2_module = compile_module(
+            "vaelspire_rbac",
+            "vaelspire/rbac/v2",
+            true,
+            &[
+                "vs_app_role",
+                "vs_app_permission",
+                "vs_app_role_permission",
+                "vs_user_role",
+                "vs_group",
+                "vs_group_member",
+                "vs_group_role",
+            ],
+            |dialect| {
+                SchemaMigrations::new()
+                    .migration(1, "vaelspire_rbac", |b| {
+                        add_rbac_tables(b, dialect, false, false)
+                    })
+                    .migration(2, "vaelspire_rbac_indexes", |b| {
+                        add_rbac_v2_indexes(b, dialect)
+                    })
+            },
+        )
+        .expect("compile v2-only rbac module");
+
+        let v2_registry = MigrationRegistry::new(DEFAULT_MIGRATION_LEDGER)
+            .expect("v2 registry")
+            .register(v2_module)
+            .expect("register v2 module");
+        v2_registry
+            .migrate_up(&manager, None)
+            .await
+            .expect("apply legacy rbac v1+v2 baseline");
+
+        let mut cfg = VaelspireBootstrapConfig::for_testing();
+        cfg.enable_oidc = true;
+        cfg.enable_roles = true;
+        cfg.enable_org_portal = true;
+        cfg.enable_proxy_apps = true;
+        cfg.enable_saml = true;
+        cfg.enable_bots = true;
+
+        let report = apply_vaelspire_migrations(&manager, &cfg)
+            .await
+            .expect("upgrade existing v2 db to v3 seamlessly");
+        assert!(report.applied_modules.iter().any(|m| m == "vaelspire_rbac"));
+
+        let pool = manager.default_pool().expect("sqlite pool");
+        let registry_count =
+            crate::ext_store::fetch_all(&*pool, "SELECT app_id FROM vs_app_registry", &[])
+                .await
+                .expect("vs_app_registry exists after v3 upgrade");
+        assert_eq!(registry_count.len(), 0);
+
+        let managed_col = crate::ext_store::fetch_all(
+            &*pool,
+            "SELECT managed_by_app FROM vs_app_role WHERE 0 = 1",
+            &[],
+        )
+        .await
+        .expect("managed_by_app column exists on vs_app_role");
+        assert_eq!(managed_col.len(), 0);
     }
 }

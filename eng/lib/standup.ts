@@ -3,7 +3,7 @@ import { sleep } from "vael:concurrency";
 import { get as envGet, toObject as envToObject } from "vael:env";
 import { cmd, execSync, runSync, whichSync } from "vael:exec";
 import { fetch } from "vael:fetch";
-import { exists, readTextFile } from "vael:fs";
+import { isNotFoundError, isDirSync, isFileSync, readTextFileSync } from "vael:fs";
 import { dirname, join } from "vael:path";
 
 export type StackName = "traefik" | "caddy";
@@ -84,7 +84,7 @@ export function repoRoot(): string {
   }
   const scriptPath = decodeURIComponent(metaUrl.slice("file://".length));
   const root = dirname(dirname(dirname(scriptPath)));
-  if (!exists(join(root, "Cargo.toml"))) {
+  if (!isFileSync(join(root, "Cargo.toml"))) {
     throw new Error(`Could not locate repository root from ${scriptPath}`);
   }
   return root;
@@ -206,7 +206,7 @@ export function runStep(
 export function ensureUiBuilt(root: string, force: boolean): void {
   const uiDir = join(root, "ui");
   const buildDir = join(uiDir, "build");
-  if (!force && exists(buildDir)) {
+  if (!force && isDirSync(buildDir)) {
     return;
   }
   if (whichSync("pnpm") === null) {
@@ -222,7 +222,7 @@ export function ensureReleaseBinaries(root: string, force: boolean): void {
   const vaelspireBin = join(root, "target", "release", "vaelspire");
   const apiAppBin = join(root, "target", "release", "vaelspire-api-app");
 
-  if (force || !exists(vaelspireBin)) {
+  if (force || !isFileSync(vaelspireBin)) {
     logInfo("Building release `vaelspire` binary with embedded UI...");
     runStep(
       cargo,
@@ -232,12 +232,12 @@ export function ensureReleaseBinaries(root: string, force: boolean): void {
         "-p",
         "vaelspire-cli",
         "--features",
-        "embed-ui,postgres,mysql,mssql",
+        "embed-ui,passkey,postgres,mysql,mssql",
       ],
       root,
     );
   }
-  if (force || !exists(apiAppBin)) {
+  if (force || !isFileSync(apiAppBin)) {
     logInfo("Building release `vaelspire-api-app` binary...");
     runStep(cargo, ["build", "--release", "-p", "vaelspire-api-app"], root);
   }
@@ -250,10 +250,15 @@ export function formatHostsBlock(): string {
 export function checkHostsFile(hostsPath = "/etc/hosts"): HostsStatus {
   const configured: string[] = [];
   const missing: string[] = [];
-  if (!exists(hostsPath)) {
-    return { configured, missing: [...LOCAL_HOSTS] };
+  let content: string;
+  try {
+    content = readTextFileSync(hostsPath);
+  } catch (err) {
+    if (isNotFoundError(err)) {
+      return { configured, missing: [...LOCAL_HOSTS] };
+    }
+    throw err;
   }
-  const content = readTextFile(hostsPath);
   const tokens = new Set<string>();
   for (const rawLine of content.split(/\r?\n/)) {
     const noComment = rawLine.split("#")[0]?.trim() ?? "";
@@ -320,7 +325,7 @@ export async function runComposeStack(stack: StackName, action: ComposeAction): 
   const root = repoRoot();
   const info = STACKS[stack];
   const fullComposePath = join(root, info.composeRelPath);
-  if (!exists(fullComposePath)) {
+  if (!isFileSync(fullComposePath)) {
     throw new Error(`Missing compose file: ${fullComposePath}`);
   }
 
@@ -481,7 +486,7 @@ export async function runLocalDev(): Promise<void> {
   ensureUiBuilt(root, buildUi);
   const cargo = envString("CARGO", "cargo");
   const binPath = join(root, "target", "debug", "vaelspire");
-  if (buildUi || !exists(binPath)) {
+  if (buildUi || !isFileSync(binPath)) {
     logInfo("Building debug `vaelspire` binary with embedded UI...");
     runStep(cargo, ["build", "-p", "vaelspire-cli", "--features", "embed-ui"], root);
   }
@@ -557,15 +562,17 @@ export function runDoctor(): void {
     logWarn(`compose: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  const paths: ReadonlyArray<readonly [string, string, boolean]> = [
-    ["Traefik compose", STACKS.traefik.composeRelPath, true],
-    ["Caddy compose", STACKS.caddy.composeRelPath, true],
-    ["Embedded UI build", "ui/build", false],
-    ["Release vaelspire", "target/release/vaelspire", false],
-    ["Release api-app", "target/release/vaelspire-api-app", false],
+  const paths: ReadonlyArray<readonly [string, string, boolean, "file" | "dir"]> = [
+    ["Traefik compose", STACKS.traefik.composeRelPath, true, "file"],
+    ["Caddy compose", STACKS.caddy.composeRelPath, true, "file"],
+    ["Embedded UI build", "ui/build", false, "dir"],
+    ["Release vaelspire", "target/release/vaelspire", false, "file"],
+    ["Release api-app", "target/release/vaelspire-api-app", false, "file"],
   ];
-  for (const [label, rel, required] of paths) {
-    if (exists(join(root, rel))) {
+  for (const [label, rel, required, kind] of paths) {
+    const target = join(root, rel);
+    const present = kind === "dir" ? isDirSync(target) : isFileSync(target);
+    if (present) {
       logOk(`${label}: ${rel}`);
     } else if (required) {
       logErr(`${label}: missing ${rel}`);

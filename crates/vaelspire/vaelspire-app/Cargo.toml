@@ -26,12 +26,15 @@ futures-util.workspace = true
 getrandom.workspace = true
 hex = "0.4"
 laravel-rust.workspace = true
+lettre.workspace = true
 mime_guess = { version = "2", optional = true }
+miniz_oxide.workspace = true
 neotales-config.workspace = true
 neotales-dbapi.workspace = true
 neotales-migration.workspace = true
 neotales-notification-sinks.workspace = true
 p384.workspace = true
+rcgen.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 roxmltree.workspace = true
@@ -43,9 +46,12 @@ sha2.workspace = true
 subtle.workspace = true
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing = "0.1"
 url.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true
+x509-parser.workspace = true
 vaelx-auth.workspace = true
 vaelx-auth-core.workspace = true
 vaelx-auth-oidc.workspace = true
@@ -58,7 +64,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { version = "1.47", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 vaelx-auth-store-sqlite.workspace = true
 
 [lints]

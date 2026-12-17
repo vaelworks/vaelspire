@@ -1,6 +1,19 @@
 <script lang="ts">
-	import { base } from '$app/paths';
-	import { signUp } from '$lib/api';
+	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
+	import { onMount } from 'svelte';
+	import { getPublicBranding, signUp, type OrgBranding } from '$lib/api';
+	import { Alert, AlertDescription } from '$lib/components/ui/alert/index.js';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import {
+		Card,
+		CardContent,
+		CardDescription,
+		CardFooter,
+		CardHeader
+	} from '$lib/components/ui/card/index.js';
+	import { Input } from '$lib/components/ui/input/index.js';
+	import { Label } from '$lib/components/ui/label/index.js';
 
 	let email = $state('');
 	let password = $state('');
@@ -8,6 +21,26 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let success = $state<string | null>(null);
+	let branding = $state<OrgBranding | null>(null);
+
+	onMount(async () => {
+		const tenantSlug = page.url.searchParams.get('tenant') ?? undefined;
+		const pub = await getPublicBranding(tenantSlug).catch(() => null);
+		if (pub) branding = pub.branding;
+	});
+
+	const displayBrand = $derived(branding?.brand_name?.trim() || 'Vaelspire');
+
+	const cssVarStyle = $derived.by(() => {
+		if (!branding) return '';
+		const vars: string[] = [];
+		if (branding.surface_color) vars.push(`--vael-brand-surface:${branding.surface_color}`);
+		if (branding.button_color) vars.push(`--vael-brand-btn:${branding.button_color}`);
+		if (branding.button_text_color)
+			vars.push(`--vael-brand-btn-text:${branding.button_text_color}`);
+		if (branding.text_color) vars.push(`--vael-brand-text:${branding.text_color}`);
+		return vars.join(';');
+	});
 
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
@@ -24,9 +57,9 @@
 		busy = true;
 		try {
 			await signUp(email.trim(), password);
-			success = 'Account created! Redirecting to sign in...';
+			success = 'Account created. Redirecting to sign in...';
 			setTimeout(() => {
-				window.location.href = `${base}/login`;
+				window.location.href = resolve('/login');
 			}, 700);
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Registration failed';
@@ -36,83 +69,98 @@
 	}
 </script>
 
-<div class="mx-auto max-w-md pt-6">
-	<div class="vs-card p-6 sm:p-8 space-y-6">
-		<div class="space-y-1.5">
-			<h1 class="text-2xl font-bold text-[#fafaf9]">Create Vaelspire Account</h1>
-			<p class="text-sm text-[#a8a29e]">
-				Passwords are hashed with Argon2id (OWASP parameters) and never stored in plaintext.
-			</p>
-		</div>
-
-		{#if error}
-			<div class="rounded-lg border border-[#dc2626]/50 bg-[#dc2626]/12 px-3.5 py-2.5 text-sm text-[#fca5a5]">
-				{error}
-			</div>
-		{/if}
-
-		{#if success}
-			<div class="rounded-lg border border-[#10b981]/50 bg-[#10b981]/12 px-3.5 py-2.5 text-sm text-[#6ee7b7]">
-				{success}
-			</div>
-		{/if}
-
-		<form onsubmit={handleSubmit} class="space-y-4">
-			<div>
-				<label for="email" class="block text-xs font-medium uppercase tracking-wider text-[#d6d3d1] mb-1.5">
-					Email Address
-				</label>
-				<input
-					id="email"
-					type="email"
-					required
-					autocomplete="email"
-					bind:value={email}
-					placeholder="you@example.com"
-					class="vs-input"
+<div style={cssVarStyle} class="mx-auto max-w-md pt-6">
+	<Card
+		style="background: var(--vael-brand-surface, undefined); color: var(--vael-brand-text, undefined);"
+		class="gap-6 p-6 sm:p-8"
+	>
+		<CardHeader class="space-y-2">
+			{#if branding?.customized && branding.logo_url}
+				<img
+					src={branding.logo_url}
+					alt="{displayBrand} Logo"
+					class="h-10 w-10 rounded-lg object-contain"
 				/>
+			{/if}
+			<div class="space-y-1.5">
+				<h1 class="text-2xl font-bold text-foreground">Create {displayBrand} Account</h1>
+				<CardDescription>
+					Register a local user account with at least a 12-character password.
+				</CardDescription>
 			</div>
+		</CardHeader>
 
-			<div>
-				<label for="password" class="block text-xs font-medium uppercase tracking-wider text-[#d6d3d1] mb-1.5">
-					Password (12+ chars)
-				</label>
-				<input
-					id="password"
-					type="password"
-					required
-					minlength="12"
-					autocomplete="new-password"
-					bind:value={password}
-					placeholder="••••••••••••"
-					class="vs-input"
-				/>
-			</div>
+		<CardContent>
+			{#if error}
+				<Alert variant="destructive">
+					<AlertDescription>{error}</AlertDescription>
+				</Alert>
+			{/if}
 
-			<div>
-				<label for="confirm" class="block text-xs font-medium uppercase tracking-wider text-[#d6d3d1] mb-1.5">
-					Confirm Password
-				</label>
-				<input
-					id="confirm"
-					type="password"
-					required
-					minlength="12"
-					autocomplete="new-password"
-					bind:value={confirmPassword}
-					placeholder="••••••••••••"
-					class="vs-input"
-				/>
-			</div>
+			{#if success}
+				<Alert variant="success" role="status">
+					<AlertDescription>{success}</AlertDescription>
+				</Alert>
+			{/if}
 
-			<button type="submit" disabled={busy} class="vs-btn-primary w-full">
-				{busy ? 'Creating Account...' : 'Create Account'}
-			</button>
-		</form>
+			<form onsubmit={handleSubmit} class="space-y-4">
+				<div class="space-y-1.5">
+					<Label for="email">Email Address</Label>
+					<Input
+						id="email"
+						type="email"
+						required
+						autocomplete="email"
+						bind:value={email}
+						placeholder="name@company.com"
+					/>
+				</div>
 
-		<div class="border-t border-[#292524] pt-4 text-center text-xs text-[#a8a29e]">
-			Already have an account?
-			<a href="{base}/login" class="font-medium text-[#fde68a] hover:underline">Sign in</a>
-		</div>
-	</div>
+				<div class="space-y-1.5">
+					<Label for="password">Password</Label>
+					<Input
+						id="password"
+						type="password"
+						required
+						minlength={12}
+						autocomplete="new-password"
+						bind:value={password}
+						placeholder="At least 12 characters"
+					/>
+				</div>
+
+				<div class="space-y-1.5">
+					<Label for="confirm">Confirm Password</Label>
+					<Input
+						id="confirm"
+						type="password"
+						required
+						minlength={12}
+						autocomplete="new-password"
+						bind:value={confirmPassword}
+						placeholder="Repeat password"
+					/>
+				</div>
+
+				<Button
+					type="submit"
+					disabled={busy}
+					style="background: var(--vael-brand-btn, undefined); color: var(--vael-brand-btn-text, undefined);"
+					class="w-full"
+				>
+					{busy ? 'Creating Account...' : 'Create Account'}
+				</Button>
+			</form>
+		</CardContent>
+
+		<CardFooter class="justify-center text-xs text-muted-foreground">
+			<span>Already have an account?</span>
+			<a
+				href={resolve('/login')}
+				class="font-medium text-[var(--vael-accent-text)] hover:underline"
+			>
+				Sign in
+			</a>
+		</CardFooter>
+	</Card>
 </div>

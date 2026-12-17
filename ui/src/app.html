@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" data-vael-theme="obsidian-forge" data-theme="dark">
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -8,9 +8,51 @@
 		<link rel="icon" type="image/png" sizes="32x32" href="%sveltekit.assets%/favicon-32.png" />
 		<link rel="icon" type="image/png" sizes="16x16" href="%sveltekit.assets%/favicon-16.png" />
 		<link rel="apple-touch-icon" sizes="180x180" href="%sveltekit.assets%/apple-touch-icon.png" />
+		<script>
+			(() => {
+				try {
+					const light = new Set([
+						'parchment-forge',
+						'alabaster-amethyst',
+						'high-contrast-light',
+						'spring-blossom',
+						'summer-solstice',
+						'storybook-chronicle'
+					]);
+					const dark = new Set([
+						'obsidian-forge',
+						'obsidian-amethyst',
+						'high-contrast-dark',
+						'winter-yuletide',
+						'autumn-harvest',
+						'hd2d-chronicle',
+						'starforge-hud'
+					]);
+					const raw = localStorage.getItem('vael-theme');
+					const id =
+						raw && (raw === 'system' || light.has(raw) || dark.has(raw)) ? raw : 'obsidian-forge';
+					const mode =
+						id === 'system'
+							? matchMedia('(prefers-color-scheme: light)').matches
+								? 'light'
+								: 'dark'
+							: light.has(id)
+								? 'light'
+								: 'dark';
+					const r = document.documentElement;
+					r.dataset.vaelTheme = id;
+					r.dataset.theme = mode;
+					r.classList.toggle('dark', mode === 'dark');
+					r.style.colorScheme = mode;
+				} catch {}
+			})();
+		</script>
 		%sveltekit.head%
 	</head>
-	<body data-sveltekit-preload-data="hover" class="bg-[#0c0a09] text-[#fafaf9] antialiased selection:bg-[#dc2626]/30 selection:text-[#fde68a]">
+	<body
+		data-sveltekit-preload-data="hover"
+		class="min-h-screen bg-background text-foreground antialiased"
+	>
 		<div style="display: contents">%sveltekit.body%</div>
 	</body>
 </html>

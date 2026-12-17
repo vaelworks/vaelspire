@@ -4,7 +4,6 @@ members = [
     "crates/vaelspire/vaelspire-app",
     "crates/vaelspire/vaelspire-cli",
     "examples/vaelspire-api-app",
-    "xtask",
 ]
 
 [workspace.package]
@@ -13,35 +12,38 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 authors = ["x0craft", "Neotales"]
-repository = "https://github.com/neotales/vaelspire"
+repository = "https://github.com/vaelworks/vaelspire"
 
 [workspace.dependencies]
 laravel-rust = { version = "=0.2.0", default-features = false }
 
-neotales-config = "0.0.0-alpha.2"
-neotales-dbapi = "0.0.0-alpha.4"
-neotales-migration = "0.0.0-alpha.4"
-neotales-notification-sinks = "0.0.0-alpha.1"
+neotales-config = "0.1.0"
+neotales-dbapi = "0.1.1"
+neotales-migration = "0.1.1"
+neotales-notification-sinks = "0.0.0-alpha.2"
 
-vaelx-auth-core = "0.0.0-alpha.3"
-vaelx-auth = "0.0.0-alpha.3"
-vaelx-auth-store-sqlite = "0.0.0-alpha.3"
-vaelx-auth-verify = "0.0.0-alpha.3"
-vaelx-auth-oidc = "0.0.0-alpha.3"
-vaelx-laravel-config = "0.0.0-alpha.2"
-vaelx-laravel-resilience = "0.0.0-alpha.1"
-vaelx-laravel-dbapi = "0.0.0-alpha.2"
-vaelx-laravel-auth = "0.0.0-alpha.3"
+vaelx-auth-core = "0.1.0"
+vaelx-auth = "0.1.0"
+vaelx-auth-store-sqlite = "0.1.0"
+vaelx-auth-verify = "0.1.0"
+vaelx-auth-oidc = "0.1.0"
+vaelx-laravel-config = "0.1.0"
+vaelx-laravel-resilience = "0.1.0"
+vaelx-laravel-dbapi = "0.1.0"
+vaelx-laravel-auth = { version = "0.1.0", features = ["email-signin"] }
 vaelspire-app = { path = "crates/vaelspire/vaelspire-app", version = "0.0.0-alpha.0" }
 
 aes-gcm = "0.11"
 base64 = "0.23"
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 ed25519-dalek = "3.0"
 futures-util = "0.3"
 getrandom = "0.4"
-p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "stream"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+miniz_oxide = "0.9"
+p384 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "pkcs8"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls-no-provider", "stream"] }
 ring = "0.17"
 roxmltree = "0.21"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -49,10 +51,13 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
 subtle = "2.6"
-tempfile = "3.24"
-tokio = { version = "1.47", features = ["rt", "sync", "time"] }
+tempfile = "3.27"
+tokio = { version = "1.54", features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 url = "2.5.9"
 uuid = { version = "1", features = ["v5", "v7", "serde"] }
+webpki-roots = "1.0"
+x509-parser = "0.18"
 zeroize = { version = "1.9.2", features = ["derive"] }
 
 [profile.release]

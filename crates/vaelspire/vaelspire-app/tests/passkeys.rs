@@ -20,10 +20,7 @@ async fn passkey_register_and_login_ceremony_begin_work() {
         .header("origin", LOCAL_ORIGIN)
         .cookie("neotales.csrf", CSRF_TOKEN)
         .header("x-csrf-token", CSRF_TOKEN)
-        .json(json!({
-            "rp_id": "localhost",
-            "origin": LOCAL_ORIGIN
-        }))
+        .json(json!({}))
         .await
         .assert_status(401);
 
@@ -51,17 +48,27 @@ async fn passkey_register_and_login_ceremony_begin_work() {
         .await;
     signin.assert_status(200);
 
-    // Begin registration produces a valid WebAuthn PublicKeyCredentialCreationOptions challenge.
+    // Client-supplied rp_id/origin overrides must be rejected (vaelx-laravel-auth 0.1.0 security guard).
+    app.post("/passkey/register/begin")
+        .with_cookies_from(&signin)
+        .header("origin", LOCAL_ORIGIN)
+        .cookie("neotales.csrf", CSRF_TOKEN)
+        .header("x-csrf-token", CSRF_TOKEN)
+        .json(json!({
+            "rp_id": "evil.example",
+            "origin": "https://evil.example"
+        }))
+        .await
+        .assert_status(400);
+
+    // Begin registration uses server-configured RP ID + validated Origin header.
     let reg_begin = app
         .post("/passkey/register/begin")
         .with_cookies_from(&signin)
         .header("origin", LOCAL_ORIGIN)
         .cookie("neotales.csrf", CSRF_TOKEN)
         .header("x-csrf-token", CSRF_TOKEN)
-        .json(json!({
-            "rp_id": "localhost",
-            "origin": LOCAL_ORIGIN
-        }))
+        .json(json!({}))
         .await;
     reg_begin.assert_status(200);
     let challenge = reg_begin.json();
@@ -76,8 +83,6 @@ async fn passkey_register_and_login_ceremony_begin_work() {
         .cookie("neotales.csrf", CSRF_TOKEN)
         .header("x-csrf-token", CSRF_TOKEN)
         .json(json!({
-            "rp_id": "localhost",
-            "origin": LOCAL_ORIGIN,
             "email": "passkey@acme.test"
         }))
         .await;

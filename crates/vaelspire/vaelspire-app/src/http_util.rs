@@ -219,25 +219,45 @@ pub(crate) async fn authenticate_scoped_headers(
     None
 }
 
-pub(crate) async fn user_is_admin(
+async fn user_has_role_or_effective(
     auth: &VaelAuth,
     pool: Option<&dyn Pool>,
     user: &VaelUser,
+    role_name: &str,
 ) -> bool {
-    if user.has_scope("admin") || user.has_scope("admin:*") {
-        return true;
-    }
-    if auth.has_role(user.id, "admin").await.unwrap_or(false) {
+    if auth.has_role(user.id, role_name).await.unwrap_or(false) {
         return true;
     }
     if let Some(p) = pool
-        && has_effective_role(p, auth.tenant_id(), user.id, "admin")
+        && has_effective_role(p, auth.tenant_id(), user.id, role_name)
             .await
             .unwrap_or(false)
     {
         return true;
     }
     false
+}
+
+pub(crate) async fn user_is_super_admin(
+    auth: &VaelAuth,
+    pool: Option<&dyn Pool>,
+    user: &VaelUser,
+) -> bool {
+    if user.has_scope("super_admin") || user.has_scope("admin:*") {
+        return true;
+    }
+    user_has_role_or_effective(auth, pool, user, "super_admin").await
+}
+
+pub(crate) async fn user_is_admin(
+    auth: &VaelAuth,
+    pool: Option<&dyn Pool>,
+    user: &VaelUser,
+) -> bool {
+    if user_is_super_admin(auth, pool, user).await || user.has_scope("admin") {
+        return true;
+    }
+    user_has_role_or_effective(auth, pool, user, "admin").await
 }
 
 pub(crate) async fn require_user(
@@ -251,18 +271,93 @@ pub(crate) async fn require_user(
     Ok((scoped, user))
 }
 
+pub(crate) async fn resolve_target_tenant_id(
+    pool: Option<&dyn Pool>,
+    raw: &str,
+) -> Result<Id, Response> {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = Id::parse_str(trimmed) {
+        if let Some(p) = pool
+            && let Ok(id_p) = crate::ext_store::id_param(parsed)
+        {
+            let rows = crate::ext_store::fetch_all(
+                p,
+                "SELECT id FROM auth_tenant WHERE id = ? LIMIT 1",
+                &[id_p],
+            )
+            .await
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant lookup failed"))?;
+            if rows.is_empty() {
+                return Err(fail(StatusCode::NOT_FOUND, "target tenant not found"));
+            }
+        }
+        return Ok(parsed);
+    }
+    let Some(p) = pool else {
+        return Ok(VaelAuth::tenant_id_for_slug(trimmed));
+    };
+    let normalized = trimmed.to_ascii_lowercase();
+    let Ok(name_p) = crate::ext_store::text_param(&normalized) else {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid tenant selector"));
+    };
+    let rows = crate::ext_store::fetch_all(
+        p,
+        "SELECT id FROM auth_tenant WHERE name = ? LIMIT 1",
+        &[name_p],
+    )
+    .await
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant lookup failed"))?;
+    let Some(r) = rows.into_iter().next() else {
+        return Err(fail(StatusCode::NOT_FOUND, "target tenant not found"));
+    };
+    crate::ext_store::decode_id_cell(&r, "id")
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "invalid tenant id"))
+}
+
 pub(crate) async fn require_admin(
     auth: &VaelAuth,
     pool: Option<&dyn Pool>,
     request: &Request,
 ) -> Result<(VaelAuth, VaelUser), Response> {
+    let override_header = request
+        .header("x-vael-admin-tenant")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let (scoped, user) = require_user(auth, request).await?;
-    if user_is_admin(&scoped, pool, &user).await {
+    if !user_is_admin(&scoped, pool, &user).await {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "forbidden: admin role or scope required",
+        ));
+    }
+    if let Some(target_raw) = override_header {
+        let target_tid = resolve_target_tenant_id(pool, &target_raw).await?;
+        if target_tid != scoped.tenant_id() {
+            if !user_is_super_admin(&scoped, pool, &user).await {
+                return Err(fail(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: super_admin required for cross-tenant management",
+                ));
+            }
+            return Ok((scoped.for_tenant(target_tid), user));
+        }
+    }
+    Ok((scoped, user))
+}
+
+pub(crate) async fn require_super_admin(
+    auth: &VaelAuth,
+    pool: Option<&dyn Pool>,
+    request: &Request,
+) -> Result<(VaelAuth, VaelUser), Response> {
+    let (scoped, user) = require_user(auth, request).await?;
+    if user_is_super_admin(&scoped, pool, &user).await {
         Ok((scoped, user))
     } else {
         Err(fail(
             StatusCode::FORBIDDEN,
-            "forbidden: admin role or scope required",
+            "forbidden: super_admin role or scope required",
         ))
     }
 }

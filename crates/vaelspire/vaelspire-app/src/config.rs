@@ -339,6 +339,16 @@ impl VaelspireRouteConfig {
                     "Exchange authorization_code / refresh_token / client_credentials / device_code / token-exchange",
                 ),
                 ("GET", "/oauth2/userinfo", "OIDC UserInfo endpoint"),
+                (
+                    "POST",
+                    "/oauth2/par",
+                    "RFC 9126 Pushed Authorization Request endpoint",
+                ),
+                (
+                    "POST",
+                    "/oauth2/logout",
+                    "OIDC Back-Channel Logout 1.0 dispatcher",
+                ),
                 ("POST", "/oauth2/introspect", "RFC 7662 token introspection"),
                 ("POST", "/oauth2/revoke", "RFC 7009 token revocation"),
             ] {
@@ -904,6 +914,7 @@ impl VaelspireBootstrapConfig {
             tenant_auto_create: true,
             allow_insecure_upstream: true,
             allow_insecure_local_cimd: true,
+            rp_id: Some("localhost".to_owned()),
             app_key_configured: true,
             digest_key_configured: true,
             ..Self::production_defaults()
@@ -1542,12 +1553,38 @@ impl VaelspireBootstrapConfig {
         let mut cfg = VaelAuthConfig::from_dbapi(self.tenant_slug.clone(), *self.digest_key)
             .prefix(&self.routes.auth_prefix)
             .mount_routes(false)
+            .admin_roles(["super_admin", "owner", "admin"])
             .policy(self.build_session_policy())
             .cookie_secure(self.cookie_secure)
             .roles(self.enable_roles)
             .auditing(self.enable_auditing)
             .trust_proxy(self.ip_source != IpSource::Direct)
             .allowed_origins(self.allowed_origins.iter().cloned());
+
+        let derived_rp_id = self
+            .rp_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                url::Url::parse(&self.issuer_url).ok().and_then(|u| {
+                    u.host_str()
+                        .filter(|h| !h.is_empty() && h.parse::<std::net::IpAddr>().is_err())
+                        .map(str::to_owned)
+                })
+            });
+        if let Some(rp_id) = derived_rp_id {
+            cfg = cfg.passkey_rp_id(rp_id);
+        }
+        if let Some(rp_origin) = self
+            .rp_origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg = cfg.passkey_origin(rp_origin);
+        }
 
         if let Some(domain) = &self.cookie_domain {
             cfg = cfg.cookie_domain(domain);

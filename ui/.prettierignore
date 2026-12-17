@@ -1,0 +1,6 @@
+build/
+.svelte-kit/
+node_modules/
+e2e/
+pnpm-lock.yaml
+src/themes.css

@@ -1,6 +1,6 @@
 import assert from "vael:assert";
 import { remove, set as envSet } from "vael:env";
-import { exists, mkdir, remove as rmPath, writeTextFile } from "vael:fs";
+import { isFileSync, mkdirSync, rmSync, writeTextFileSync } from "vael:fs";
 import { join } from "vael:path";
 import { test } from "vael:test";
 import {
@@ -15,13 +15,13 @@ import {
 
 test("repoRoot locates workspace Cargo.toml and both compose.yaml stacks exist", () => {
   const root = repoRoot();
-  assert(exists(join(root, "Cargo.toml")), "Cargo.toml must exist at repo root");
+  assert(isFileSync(join(root, "Cargo.toml")), "Cargo.toml must exist at repo root");
   assert(
-    exists(join(root, STACKS.traefik.composeRelPath)),
+    isFileSync(join(root, STACKS.traefik.composeRelPath)),
     `Missing ${STACKS.traefik.composeRelPath}`,
   );
   assert(
-    exists(join(root, STACKS.caddy.composeRelPath)),
+    isFileSync(join(root, STACKS.caddy.composeRelPath)),
     `Missing ${STACKS.caddy.composeRelPath}`,
   );
 });
@@ -100,10 +100,10 @@ test("formatHostsBlock and checkHostsFile detect configured and missing hosts", 
   assert(block.includes("portal.vaelspire.local"));
 
   const tmpDir = join(repoRoot(), "target", "vaeljs-hosts-test");
-  mkdir(tmpDir, { recursive: true });
+  mkdirSync(tmpDir, { recursive: true });
   try {
     const hostsFile = join(tmpDir, "hosts");
-    writeTextFile(
+    writeTextFileSync(
       hostsFile,
       [
         "127.0.0.1 localhost",
@@ -122,6 +122,6 @@ test("formatHostsBlock and checkHostsFile detect configured and missing hosts", 
       "api-app.vaelspire.local",
     ]);
   } finally {
-    rmPath(tmpDir, { recursive: true });
+    rmSync(tmpDir, { recursive: true });
   }
 });

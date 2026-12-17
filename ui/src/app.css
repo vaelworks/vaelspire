@@ -1,110 +1,111 @@
 @import 'tailwindcss';
+@import 'tw-animate-css';
+@import '@fontsource/ibm-plex-sans/400.css';
+@import '@fontsource/ibm-plex-sans/500.css';
+@import '@fontsource/ibm-plex-sans/600.css';
+@import '@fontsource/ibm-plex-sans/700.css';
+@import '@fontsource/jetbrains-mono/400.css';
+@import '@fontsource/jetbrains-mono/500.css';
+@import '@fontsource/jetbrains-mono/600.css';
+@import './themes.css';
 
-/* Vaelspire Obsidian Forge Palette: Warm Obsidian, Dragon-Ember Crimson, Molten Brass/Amber-Gold */
-:root {
-	--vs-bg: #0c0a09;
-	--vs-surface-1: #141110;
-	--vs-surface-2: #1c1917;
-	--vs-border: #292524;
-	--vs-crimson: #dc2626;
-	--vs-ember: #ea580c;
-	--vs-gold: #f59e0b;
-	--vs-gold-soft: #fde68a;
-	--vs-emerald: #10b981;
-	--vs-neotales: #a855f7;
+@theme inline {
+	--font-sans: 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif;
+	--font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+	--color-background: var(--vael-bg-canvas);
+	--color-foreground: var(--vael-text-primary);
+	--color-card: var(--vael-bg-surface);
+	--color-card-foreground: var(--vael-text-primary);
+	--color-popover: var(--vael-bg-elevated);
+	--color-popover-foreground: var(--vael-text-primary);
+	--color-primary: var(--vael-accent-solid);
+	--color-primary-foreground: var(--vael-text-on-accent);
+	--color-secondary: var(--vael-bg-elevated);
+	--color-secondary-foreground: var(--vael-text-primary);
+	--color-muted: var(--vael-bg-elevated);
+	--color-muted-foreground: var(--vael-text-muted);
+	--color-accent: var(--vael-accent-tint);
+	--color-accent-foreground: var(--vael-text-primary);
+	--color-destructive: var(--vael-status-danger);
+	--color-destructive-foreground: var(--vael-bg-canvas);
+	--color-border: var(--vael-border-default);
+	--color-input: var(--vael-border-strong);
+	--color-ring: var(--vael-focus-ring);
+
+	--radius-sm: var(--vael-radius-sm);
+	--radius-md: var(--vael-radius-md);
+	--radius-lg: var(--vael-radius-lg);
+
+	/* Non-cyan shadcn chart slots (amber, emerald, royal-indigo, crimson, purple) */
+	--color-chart-1: #d97706;
+	--color-chart-2: #15803d;
+	--color-chart-3: #4338ca;
+	--color-chart-4: #be123c;
+	--color-chart-5: #6d28d9;
 }
 
-body {
-	background-color: var(--vs-bg);
-	background-image:
-		radial-gradient(ellipse 80% 50% at 50% -15%, rgba(220, 38, 38, 0.16), transparent),
-		radial-gradient(ellipse 60% 40% at 85% 10%, rgba(217, 119, 6, 0.1), transparent);
-	min-height: 100vh;
+@layer base {
+	body {
+		background-color: var(--vael-bg-canvas);
+		color: var(--vael-text-primary);
+		font-family: var(--vael-font-sans);
+		min-height: 100vh;
+	}
+
+	table {
+		font-variant-numeric: tabular-nums;
+	}
+
+	a:focus-visible,
+	button:focus-visible,
+	input:focus-visible,
+	select:focus-visible,
+	textarea:focus-visible,
+	summary:focus-visible {
+		outline: 2px solid var(--vael-focus-ring);
+		outline-offset: 2px;
+	}
+
+	input::placeholder,
+	textarea::placeholder {
+		color: var(--vael-text-muted);
+		opacity: 0.72;
+	}
 }
 
-.vs-card {
-	background: linear-gradient(180deg, rgba(28, 25, 23, 0.92), rgba(20, 17, 16, 0.96));
-	border: 1px solid #292524;
-	border-radius: 0.875rem;
-	box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+/* Layer 1 skin structure overrides (compact, keyboard/a11y safe) */
+:root[data-vael-theme='high-contrast-dark'] [data-slot='card'],
+:root[data-vael-theme='high-contrast-light'] [data-slot='card'],
+:root[data-vael-theme='high-contrast-dark'] [data-slot='button'],
+:root[data-vael-theme='high-contrast-light'] [data-slot='button'],
+:root[data-vael-theme='high-contrast-dark'] [data-slot='input'],
+:root[data-vael-theme='high-contrast-light'] [data-slot='input'] {
+	border-width: 2px;
 }
 
-.vs-input {
-	width: 100%;
-	background-color: #0c0a09;
-	border: 1px solid #3f3834;
-	border-radius: 0.5rem;
-	padding: 0.625rem 0.85rem;
-	color: #fafaf9;
-	font-size: 0.925rem;
-	transition: border-color 0.15s ease, box-shadow 0.15s ease;
+:root[data-vael-theme='storybook-chronicle'] h1 {
+	font-family:
+		Iowan Old Style,
+		Georgia,
+		Palatino,
+		serif;
 }
 
-.vs-input:focus {
-	outline: none;
-	border-color: #f59e0b;
-	box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.18);
+:root[data-vael-theme='hd2d-chronicle'] [data-slot='card'] {
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--vael-ornament, #e6b34b) 35%, transparent);
 }
 
-.vs-btn-primary {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	gap: 0.5rem;
-	background: linear-gradient(135deg, #dc2626, #ea580c);
-	color: #fffbeb;
-	font-weight: 600;
-	padding: 0.6rem 1.1rem;
-	border-radius: 0.5rem;
-	border: 1px solid rgba(251, 191, 36, 0.25);
-	cursor: pointer;
-	transition: filter 0.15s ease, transform 0.1s ease;
+:root[data-vael-theme='starforge-hud'] [data-slot='card'] {
+	clip-path: polygon(0 8px, 8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%);
 }
 
-.vs-btn-primary:hover:not(:disabled) {
-	filter: brightness(1.1);
-}
-
-.vs-btn-primary:disabled {
-	opacity: 0.55;
-	cursor: not-allowed;
-}
-
-.vs-btn-secondary {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	gap: 0.5rem;
-	background-color: #1c1917;
-	color: #e7e5e4;
-	font-weight: 500;
-	padding: 0.55rem 1rem;
-	border-radius: 0.5rem;
-	border: 1px solid #3f3834;
-	cursor: pointer;
-	transition: border-color 0.15s ease, color 0.15s ease;
-}
-
-.vs-btn-secondary:hover:not(:disabled) {
-	border-color: #d97706;
-	color: #fde68a;
-}
-
-.vs-btn-danger {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	gap: 0.4rem;
-	background-color: rgba(220, 38, 38, 0.14);
-	color: #fca5a5;
-	font-weight: 500;
-	padding: 0.4rem 0.75rem;
-	border-radius: 0.5rem;
-	border: 1px solid rgba(220, 38, 38, 0.35);
-	cursor: pointer;
-}
-
-.vs-btn-danger:hover {
-	background-color: rgba(220, 38, 38, 0.24);
-	color: #fecaca;
+@media (prefers-reduced-motion: no-preference) {
+	:root[data-vael-theme='starforge-hud'] [data-slot='button'],
+	:root[data-vael-theme='hd2d-chronicle'] [data-slot='button'] {
+		transition:
+			background-color 0.14s ease,
+			border-color 0.14s ease,
+			color 0.14s ease;
+	}
 }

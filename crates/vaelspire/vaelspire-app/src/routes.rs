@@ -27,6 +27,7 @@ use vaelx_laravel_resilience::{InMemoryRateLimitStore, RateLimitStore, VaelThrot
 
 use crate::agent_oauth;
 use crate::bots;
+use crate::branding;
 use crate::config::{
     UiMode, VaelspireBootstrapConfig, VaelspireRouteConfig, join_route_path, normalize_prefix,
 };
@@ -34,9 +35,11 @@ use crate::gdpr;
 use crate::http_util::{
     default_rp_id, fail, ok_json, parse_json_body, require_admin, resolve_request_auth,
 };
+use crate::mail;
 use crate::metrics::Metrics;
 use crate::oidc_http;
 use crate::org;
+use crate::portal;
 use crate::proxy;
 use crate::rbac;
 use crate::saml;
@@ -70,7 +73,7 @@ impl VaelspireRoutes {
         rate_store: Arc<InMemoryRateLimitStore>,
         metrics: Arc<Metrics>,
     ) {
-        let auth_cfg = cfg.vael_auth_config();
+        let auth_cfg = cfg.vael_auth_config().on_proof(|_, _, _| {});
         Self::mount_under(route, &cfg.routes.auth_prefix, move |r| {
             Self::mount_auth(r, &auth_cfg);
         });
@@ -120,9 +123,10 @@ impl VaelspireRoutes {
         }
     }
 
-    /// Mounts `vaelx-laravel-auth` routes with relative paths on `route`.
+    /// Mounts `vaelx-laravel-auth` user and admin routes with relative paths on `route`.
     pub fn mount_auth(route: &mut Router, auth_cfg: &VaelAuthConfig) {
         vaelx_laravel_auth::register_routes(route, auth_cfg);
+        vaelx_laravel_auth::register_admin_routes(route, auth_cfg);
     }
 
     /// Mounts OIDC 1.0 & OAuth 2.0 routes with relative paths on `route`.
@@ -170,6 +174,10 @@ impl VaelspireRoutes {
         if throttle_on {
             auth_post.middleware(make_throttle("oidc_authorize_post"));
         }
+        let par_route = route.post("/oauth2/par", oidc_http::oidc_par);
+        if throttle_on {
+            par_route.middleware(make_throttle("oidc_par"));
+        }
         let dev_auth = route.post(
             "/oauth2/device_authorization",
             agent_oauth::device_authorization,
@@ -184,6 +192,7 @@ impl VaelspireRoutes {
             token_route.middleware(make_throttle("oidc_token"));
         }
         route.get("/oauth2/userinfo", oidc_http::oidc_userinfo);
+        route.post("/oauth2/logout", oidc_http::oidc_backchannel_logout);
         let introspect_route = route.post("/oauth2/introspect", oidc_http::oidc_introspect);
         if throttle_on {
             introspect_route.middleware(make_throttle("oidc_introspect"));
@@ -236,6 +245,33 @@ impl VaelspireRoutes {
             fwd_route.middleware(throttle);
         }
         route.post("/admin/alerts/test", admin_alerts_test);
+        route.get("/auth/branding", branding::get_public_branding);
+        route.get("/admin/branding", branding::admin_get_branding);
+        route.put("/admin/branding", branding::admin_update_branding);
+        route.delete("/admin/branding", branding::admin_reset_branding);
+        route.get("/admin/mail/providers", mail::admin_list_mail_providers);
+        route.post("/admin/mail/providers", mail::admin_create_mail_provider);
+        route.patch(
+            "/admin/mail/providers/{provider_id}",
+            mail::admin_update_mail_provider,
+        );
+        route.delete(
+            "/admin/mail/providers/{provider_id}",
+            mail::admin_delete_mail_provider,
+        );
+        route.post(
+            "/admin/mail/providers/{provider_id}/test",
+            mail::admin_test_mail_provider,
+        );
+        route.get("/portal/me", portal::portal_me);
+        route.get("/portal/apps", portal::portal_apps);
+        route.get("/admin/dashboard", portal::admin_dashboard);
+        route.get("/admin/users", portal::admin_list_users);
+        route.get("/admin/users/{user_id}", portal::admin_get_user);
+        route.patch("/admin/users/{user_id}", portal::admin_update_user);
+        route.get("/super/tenants", portal::super_list_tenants);
+        route.post("/super/tenants", portal::super_create_tenant);
+        route.patch("/super/tenants/{tenant_id}", portal::super_update_tenant);
 
         if cfg.enable_oidc {
             route.get("/admin/oidc/clients", oidc_http::admin_list_oidc_clients);
@@ -272,10 +308,20 @@ impl VaelspireRoutes {
 
         if cfg.enable_saml {
             route.get("/saml/metadata", oidc_http::saml_metadata);
-            let saml_sso_route = route.get("/saml/sso", saml::saml_sso);
+            let saml_sso_get = route.get("/saml/sso", saml::saml_sso);
             if cfg.rate_limit_enabled && cfg.rate_limit_auth_per_min > 0 {
                 let m = Arc::clone(metrics);
-                saml_sso_route.middleware(
+                saml_sso_get.middleware(
+                    VaelThrottle::per_minute(cfg.rate_limit_auth_per_min)
+                        .bucket("saml_sso")
+                        .with_store(Arc::clone(rate_store) as Arc<dyn RateLimitStore>)
+                        .on_denied(move || m.record_rate_limit_denied()),
+                );
+            }
+            let saml_sso_post = route.post("/saml/sso", saml::saml_sso);
+            if cfg.rate_limit_enabled && cfg.rate_limit_auth_per_min > 0 {
+                let m = Arc::clone(metrics);
+                saml_sso_post.middleware(
                     VaelThrottle::per_minute(cfg.rate_limit_auth_per_min)
                         .bucket("saml_sso")
                         .with_store(Arc::clone(rate_store) as Arc<dyn RateLimitStore>)
@@ -285,6 +331,14 @@ impl VaelspireRoutes {
             route.get("/admin/saml/sps", saml::admin_list_saml_sps);
             route.post("/admin/saml/sps", saml::admin_create_saml_sp);
             route.delete("/admin/saml/sps/{id}", saml::admin_delete_saml_sp);
+            route.get("/admin/saml/certs", saml::admin_list_saml_certs);
+            route.post("/admin/saml/certs/generate", saml::admin_generate_saml_cert);
+            route.post("/admin/saml/certs/import", saml::admin_import_saml_cert);
+            route.post(
+                "/admin/saml/certs/{id}/activate",
+                saml::admin_activate_saml_cert,
+            );
+            route.delete("/admin/saml/certs/{id}", saml::admin_delete_saml_cert);
         }
 
         if cfg.enable_roles {
@@ -338,8 +392,16 @@ impl VaelspireRoutes {
     fn mount_rbac_routes(route: &mut Router) {
         route.get("/admin/rbac/roles", rbac::list_roles);
         route.post("/admin/rbac/roles", rbac::create_role);
+        route.delete("/admin/rbac/roles/{role_id}", rbac::delete_role);
         route.get("/admin/rbac/permissions", rbac::list_permissions);
         route.post("/admin/rbac/permissions", rbac::create_permission);
+        route.delete("/admin/rbac/permissions/{perm_id}", rbac::delete_permission);
+        route.get("/admin/apps/registry", rbac::list_app_registry);
+        route.post("/apps/{app_id}/rbac/sync", rbac::sync_app_rbac);
+        route.get(
+            "/admin/rbac/roles/{role_id}/permissions",
+            rbac::list_role_permissions,
+        );
         route.post(
             "/admin/rbac/roles/{role_id}/permissions/{perm_id}",
             rbac::grant_permission_to_role,
@@ -354,6 +416,10 @@ impl VaelspireRoutes {
         );
         route.get("/admin/rbac/groups", rbac::list_groups);
         route.post("/admin/rbac/groups", rbac::create_group);
+        route.get(
+            "/admin/rbac/groups/{group_id}/members",
+            rbac::list_group_members,
+        );
         route.post(
             "/admin/rbac/groups/{group_id}/members/{user_id}",
             rbac::add_group_member,
@@ -361,6 +427,10 @@ impl VaelspireRoutes {
         route.delete(
             "/admin/rbac/groups/{group_id}/members/{user_id}",
             rbac::remove_group_member,
+        );
+        route.get(
+            "/admin/rbac/groups/{group_id}/roles",
+            rbac::list_group_roles,
         );
         route.post(
             "/admin/rbac/groups/{group_id}/roles/{role_id}",
@@ -397,9 +467,33 @@ impl VaelspireRoutes {
         route.post("/org/portal/domains/{id}/verify", org::verify_org_domain);
         route.get("/org/portal/idps", org::list_org_idps);
         route.post("/org/portal/idps", org::create_org_idp);
+        route.patch("/org/portal/idps/{id}", org::update_org_idp);
         route.post("/org/portal/idps/{id}/test", org::test_org_idp);
+        route.post(
+            "/org/portal/idps/{id}/preview-mapping",
+            org::preview_idp_mapping,
+        );
         route.delete("/org/portal/idps/{id}", org::delete_org_idp);
         route.post("/org/portal/scim-tokens", org::create_scim_token);
+        route.get(
+            "/auth/sso/saml/{idp_id}/metadata",
+            crate::saml_sp::saml_sp_metadata,
+        );
+        let saml_acs = route.post(
+            "/auth/sso/saml/{idp_id}/acs",
+            crate::saml_sp::handle_saml_acs_request,
+        );
+        if throttle_on {
+            saml_acs.middleware(make_throttle("sso_callback"));
+        }
+        let ldap_post = route.post("/auth/sso/{idp_id}/ldap/login", crate::ldap::ldap_login);
+        if throttle_on {
+            ldap_post.middleware(make_throttle("sso_callback"));
+        }
+        let jwt_post = route.post("/auth/sso/{idp_id}/jwt", crate::jwt_idp::jwt_direct_login);
+        if throttle_on {
+            jwt_post.middleware(make_throttle("sso_callback"));
+        }
         let sso_start = route.get("/auth/sso/{idp_id}/start", org::sso_start);
         if throttle_on {
             sso_start.middleware(make_throttle("sso_start"));

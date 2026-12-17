@@ -1,0 +1,53 @@
+# syntax=docker/dockerfile:1.7
+FROM rust:1.100-slim-bookworm AS builder
+
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY examples ./examples
+COPY ui/build ./ui/build
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    cargo build --release -p vaelspire-cli --features embed-ui,passkey,postgres,mysql,mssql \
+    && mkdir -p /out \
+    && cp /app/target/release/vaelspire /out/vaelspire
+
+FROM debian:bookworm-slim
+
+LABEL org.opencontainers.image.title="Vaelspire" \
+      org.opencontainers.image.description="Lightweight Rust Open-Core Identity & Auth Platform by Neotales" \
+      org.opencontainers.image.source="https://github.com/vaelworks/vaelspire" \
+      org.opencontainers.image.documentation="https://vaelspire.dev" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 vaelspire \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin vaelspire \
+    && mkdir -p /data \
+    && chown -R 10001:10001 /data
+
+COPY --from=builder /out/vaelspire /usr/local/bin/vaelspire
+RUN chmod 0755 /usr/local/bin/vaelspire
+
+WORKDIR /data
+EXPOSE 8080
+ENV VAELSPIRE_BIND=0.0.0.0:8080 \
+    VAELSPIRE_DATABASE_URL=/data/vaelspire.db
+USER 10001:10001
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/readyz || exit 1
+
+ENTRYPOINT ["/usr/local/bin/vaelspire"]
+CMD ["serve"]

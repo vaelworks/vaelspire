@@ -5,7 +5,7 @@ ARG BIN_DIR=dist/linux
 
 LABEL org.opencontainers.image.title="Vaelspire" \
       org.opencontainers.image.description="Lightweight Rust Open-Core Identity & Auth Platform by Neotales" \
-      org.opencontainers.image.source="https://github.com/neotales/vaelspire" \
+      org.opencontainers.image.source="https://github.com/vaelworks/vaelspire" \
       org.opencontainers.image.documentation="https://vaelspire.dev" \
       org.opencontainers.image.licenses="MIT"
 

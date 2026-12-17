@@ -11,37 +11,6 @@ use neotales_dbapi::{
 };
 use vaelx_auth_core::Id;
 
-use crate::config::VaelspireBootstrapConfig;
-
-/// Returns all DDL statements required for enabled `vs_*` modules in the given `dialect`.
-#[must_use]
-pub fn extended_schema_statements(
-    dialect: Option<Dialect>,
-    cfg: &VaelspireBootstrapConfig,
-) -> Vec<String> {
-    let dialect = dialect.unwrap_or(Dialect::Sqlite);
-    crate::migrations::extended_schema_plan(dialect, cfg)
-        .to_sql(dialect)
-        .unwrap_or_default()
-}
-
-/// Conditionally creates enabled `vs_*` tables over `pool` (`neotales-dbapi`, zero `SQLx`).
-///
-/// Only enabled feature modules materialize their extended tables so minimal deployments keep
-/// an uncluttered schema cleanly aligned with `vaelx-auth-migrations`.
-///
-/// # Errors
-/// Returns [`DbError`] if any DDL execution fails.
-pub async fn ensure_extended_schema(
-    pool: &dyn Pool,
-    cfg: &VaelspireBootstrapConfig,
-) -> Result<(), DbError> {
-    for stmt in extended_schema_statements(pool.dialect(), cfg) {
-        pool.execute_async(&stmt, QueryOptions::new()).await?;
-    }
-    Ok(())
-}
-
 /// Converts an [`Id`] into a byte-encoded [`Value`] matching `vs_*` (`BLOB` / `BYTEA` /
 /// `BINARY(16)` / `VARBINARY(16)`) columns.
 #[must_use]
@@ -443,11 +412,7 @@ pub async fn fetch_all(
 mod tests {
     use neotales_dbapi::Dialect;
 
-    use super::{
-        extended_schema_statements, render_insert_ignore, render_mssql_upsert, render_upsert,
-        translate_sql,
-    };
-    use crate::config::VaelspireBootstrapConfig;
+    use super::{render_insert_ignore, render_mssql_upsert, render_upsert, translate_sql};
 
     #[test]
     fn translate_sql_handles_all_four_dialects_and_limits() {
@@ -518,49 +483,5 @@ mod tests {
             ins,
             "INSERT INTO vs_org_policy (tenant_id, email_policy) VALUES (@P1, @P2)"
         );
-    }
-
-    #[test]
-    fn extended_schema_generates_valid_statements_for_mysql_and_mssql() {
-        let cfg = VaelspireBootstrapConfig::for_testing();
-        let mysql_ddl = extended_schema_statements(Some(Dialect::MySql), &cfg);
-        assert_ne!(mysql_ddl.len(), 0);
-        assert!(
-            mysql_ddl
-                .iter()
-                .any(|s| s.starts_with("create table if not exists `vs_")
-                    && s.contains("varbinary(16)")
-                    && s.contains("bigint"))
-        );
-
-        let sql_server_ddl = extended_schema_statements(Some(Dialect::Mssql), &cfg);
-        assert_ne!(sql_server_ddl.len(), 0);
-        assert!(
-            sql_server_ddl
-                .iter()
-                .any(|s| s.starts_with("if object_id('[dbo].")
-                    && s.contains("varbinary(16)")
-                    && s.contains("nvarchar")
-                    && s.contains("bigint"))
-        );
-    }
-
-    #[tokio::test]
-    async fn ensure_extended_schema_executes_on_sqlite() {
-        let mut cfg = VaelspireBootstrapConfig::for_testing();
-        cfg.enable_saml = true;
-        cfg.enable_bots = true;
-        let manager = vaelx_laravel_dbapi::DbapiManager::connect(
-            &vaelx_laravel_dbapi::DbapiConfig::sqlite_memory(),
-        )
-        .await
-        .expect("sqlite connection");
-        let pool = manager.default_pool().expect("default pool");
-        super::ensure_extended_schema(&*pool, &cfg)
-            .await
-            .expect("ensure extended schema executes");
-        super::ensure_extended_schema(&*pool, &cfg)
-            .await
-            .expect("ensure extended schema is idempotent");
     }
 }

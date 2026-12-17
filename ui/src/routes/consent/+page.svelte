@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { base } from '$app/paths';
+	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import {
@@ -9,6 +9,10 @@
 		isSafeHttpUrl,
 		type SessionInfo
 	} from '$lib/api';
+	import { Alert, AlertDescription, AlertTitle } from '$lib/components/ui/alert/index.js';
+	import { Badge } from '$lib/components/ui/badge/index.js';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import { Card, CardContent, CardDescription, CardHeader } from '$lib/components/ui/card/index.js';
 
 	let session = $state<SessionInfo | null>(null);
 	let loading = $state(true);
@@ -65,7 +69,7 @@
 	function denyAuthorization() {
 		const safeRedirect = isSafeHttpUrl(redirectUri);
 		if (!safeRedirect) {
-			window.location.href = `${base}/`;
+			window.location.href = resolve('/');
 			return;
 		}
 		const target = new URL(safeRedirect);
@@ -76,88 +80,90 @@
 </script>
 
 <div class="mx-auto max-w-lg pt-6">
-	<div class="vs-card p-6 sm:p-8 space-y-6">
-		<div class="space-y-1.5">
-			<span class="inline-flex items-center rounded-full border border-[#d97706]/40 bg-[#d97706]/10 px-2.5 py-0.5 text-xs font-semibold text-[#fde68a]">
-				OpenID Connect Authorization
-			</span>
-			<h1 class="text-2xl font-bold text-[#fafaf9]">Approve Application Access</h1>
-			<p class="text-sm text-[#a8a29e]">
-				Review the requested permissions before Vaelspire issues a single-use authorization code.
-			</p>
-		</div>
+	<Card class="gap-6 p-6 sm:p-8">
+		<CardHeader class="space-y-1.5">
+			<h1 class="text-2xl font-bold text-foreground">Approve Application Access</h1>
+			<CardDescription>
+				Review the requested permissions before granting access to this application.
+			</CardDescription>
+		</CardHeader>
 
-		{#if !clientId || !redirectUri}
-			<div class="rounded-lg border border-[#d97706]/40 bg-[#d97706]/10 p-4 text-sm text-[#fde68a] space-y-2">
-				<p class="font-semibold">No active OIDC request parameters detected.</p>
-				<p class="text-xs text-[#d6d3d1]">
-					Pass <code class="text-[#fde68a]">?client_id=...&amp;redirect_uri=...&amp;scope=openid+email&amp;code_challenge=...</code> to preview consent, or launch an OIDC login from a registered client like Vaelsgard.
-				</p>
-			</div>
-		{:else if loading}
-			<div class="text-sm text-[#a8a29e]">Checking active session...</div>
-		{:else if !session}
-			<div class="rounded-lg border border-[#dc2626]/40 bg-[#dc2626]/10 p-4 space-y-3">
-				<p class="text-sm text-[#fca5a5]">Sign in first to authorize <strong>{clientId}</strong>.</p>
-				<a
-					href="{base}/login?next={encodeURIComponent(page.url.pathname + page.url.search)}"
-					class="vs-btn-primary text-sm"
-				>
-					Sign In to Continue
-				</a>
-			</div>
-		{:else}
-			<div class="space-y-4">
-				<div class="rounded-lg border border-[#292524] bg-[#0c0a09] p-4 space-y-2 text-sm">
-					<div class="flex justify-between gap-4">
-						<span class="text-[#a8a29e]">Application</span>
-						<span class="font-mono font-semibold text-[#fde68a]">{clientId}</span>
-					</div>
-					<div class="flex justify-between gap-4">
-						<span class="text-[#a8a29e]">Callback URI</span>
-						<span class="font-mono text-xs text-[#e7e5e4] truncate">{redirectUri}</span>
-					</div>
-					<div class="flex justify-between gap-4">
-						<span class="text-[#a8a29e]">PKCE Protection</span>
-						<span class="text-xs font-medium {codeChallenge ? 'text-[#6ee7b7]' : 'text-[#f59e0b]'}">
-							{codeChallenge ? `Enabled (${codeChallengeMethod})` : 'Not supplied'}
-						</span>
-					</div>
+		<CardContent>
+			{#if !clientId || !redirectUri}
+				<Alert variant="warning">
+					<AlertTitle>No OIDC authorization request parameters supplied.</AlertTitle>
+					<AlertDescription>
+						Launch sign-in from a configured OIDC client to review application consent.
+					</AlertDescription>
+				</Alert>
+			{:else if loading}
+				<div role="status" aria-busy="true" class="text-sm text-muted-foreground">
+					Checking active session...
 				</div>
-
-				<div>
-					<div class="text-xs font-semibold uppercase tracking-wider text-[#a8a29e] mb-2">
-						Requested Scopes
-					</div>
-					<div class="flex flex-wrap gap-2">
-						{#each scopes as scope}
-							<span class="rounded-md border border-[#3f3834] bg-[#1c1917] px-2.5 py-1 font-mono text-xs text-[#fde68a]">
-								{scope}
-							</span>
-						{/each}
-					</div>
-				</div>
-
-				{#if error}
-					<div class="rounded-lg border border-[#dc2626]/40 bg-[#dc2626]/10 p-3 text-xs text-[#fca5a5]">
-						{error}
-					</div>
-				{/if}
-
-				<div class="flex items-center gap-3 pt-2">
-					<button
-						type="button"
-						disabled={submitting}
-						onclick={approveAuthorization}
-						class="vs-btn-primary flex-1"
+			{:else if !session}
+				<Alert variant="destructive">
+					<AlertDescription class="space-y-3">
+						<p>Sign in first to authorize <strong>{clientId}</strong>.</p>
+						<Button
+							href={`${resolve('/login')}?next=${encodeURIComponent(page.url.pathname + page.url.search)}`}
+							size="sm"
+						>
+							Sign In to Continue
+						</Button>
+					</AlertDescription>
+				</Alert>
+			{:else}
+				<div class="space-y-4">
+					<div
+						class="space-y-2 rounded-lg border border-border bg-[var(--vael-bg-sunken)] p-4 text-sm"
 					>
-						{submitting ? 'Authorizing…' : 'Approve & Continue'}
-					</button>
-					<button type="button" disabled={submitting} onclick={denyAuthorization} class="vs-btn-secondary">
-						Deny
-					</button>
+						<div class="flex justify-between gap-4">
+							<span class="text-muted-foreground">Application</span>
+							<span class="font-mono font-semibold text-[var(--vael-accent-text)]">{clientId}</span>
+						</div>
+						<div class="flex justify-between gap-4">
+							<span class="text-muted-foreground">Callback URI</span>
+							<span class="min-w-0 truncate font-mono text-xs text-foreground">{redirectUri}</span>
+						</div>
+						<div class="flex justify-between gap-4">
+							<span class="text-muted-foreground">PKCE Protection</span>
+							<span
+								class="text-xs font-medium {codeChallenge
+									? 'text-[var(--vael-status-success)]'
+									: 'text-[var(--vael-status-warn)]'}"
+							>
+								{codeChallenge ? `Enabled (${codeChallengeMethod})` : 'Not supplied'}
+							</span>
+						</div>
+					</div>
+
+					<div>
+						<div class="mb-2 text-xs font-medium text-muted-foreground">Requested Scopes</div>
+						<div class="flex flex-wrap gap-2">
+							{#each scopes as scope (scope)}
+								<Badge variant="outline" class="bg-muted font-mono text-[var(--vael-accent-text)]">
+									{scope}
+								</Badge>
+							{/each}
+						</div>
+					</div>
+
+					{#if error}
+						<Alert variant="destructive">
+							<AlertDescription>{error}</AlertDescription>
+						</Alert>
+					{/if}
+
+					<div class="flex items-center gap-3 pt-2">
+						<Button disabled={submitting} onclick={approveAuthorization} class="flex-1">
+							{submitting ? 'Authorizing...' : 'Approve & Continue'}
+						</Button>
+						<Button variant="outline" disabled={submitting} onclick={denyAuthorization}>
+							Deny
+						</Button>
+					</div>
 				</div>
-			</div>
-		{/if}
-	</div>
+			{/if}
+		</CardContent>
+	</Card>
 </div>

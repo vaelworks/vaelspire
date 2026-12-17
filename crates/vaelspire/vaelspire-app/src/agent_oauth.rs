@@ -24,7 +24,9 @@ use p384::ecdsa::{
 };
 use ring::hmac;
 use ring::signature::{
-    ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey,
+    ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, RSA_PKCS1_2048_8192_SHA256,
+    RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, RSA_PSS_2048_8192_SHA256,
+    RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512, UnparsedPublicKey,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -274,17 +276,27 @@ impl AgentSigningKey {
     /// # Errors
     /// Returns an error string on serialization or cryptographic failure.
     pub fn sign_jwt(&self, claims: &AgentJwtClaims) -> Result<String, String> {
+        let payload = serde_json::to_value(claims)
+            .map_err(|e| format!("failed to serialize JWT claims: {e}"))?;
+        self.sign_typed_claims("JWT", &payload)
+    }
+
+    /// Signs arbitrary JSON `payload` claims into a compact JWS with the requested `typ` header.
+    ///
+    /// # Errors
+    /// Returns an error string on serialization or cryptographic failure.
+    pub(crate) fn sign_typed_claims(&self, typ: &str, payload: &Value) -> Result<String, String> {
         let (alg_str, kid) = match self {
             Self::Es384 { kid, .. } => ("ES384", kid.as_str()),
             Self::Ed25519 { kid, .. } => ("EdDSA", kid.as_str()),
         };
         let header_json = serde_json::to_vec(&json!({
-            "typ": "JWT",
+            "typ": typ,
             "alg": alg_str,
             "kid": kid,
         }))
         .map_err(|e| format!("failed to serialize JWT header: {e}"))?;
-        let payload_json = serde_json::to_vec(claims)
+        let payload_json = serde_json::to_vec(payload)
             .map_err(|e| format!("failed to serialize JWT claims: {e}"))?;
         let header_b64 = URL_SAFE_NO_PAD.encode(header_json);
         let payload_b64 = URL_SAFE_NO_PAD.encode(payload_json);
@@ -769,7 +781,7 @@ fn push_der_integer(out: &mut Vec<u8>, raw: &[u8]) {
     out.extend_from_slice(trimmed);
 }
 
-pub(crate) fn encode_rsa_spki_pkcs1_der(n: &[u8], e: &[u8]) -> Vec<u8> {
+fn encode_rsa_spki_pkcs1_der(n: &[u8], e: &[u8]) -> Vec<u8> {
     let mut seq_body = Vec::with_capacity(n.len() + e.len() + 16);
     push_der_integer(&mut seq_body, n);
     push_der_integer(&mut seq_body, e);
@@ -943,6 +955,85 @@ pub fn validate_public_jwk(jwk: &Value) -> Result<(), &'static str> {
     compute_jwk_thumbprint(jwk).map(|_| ())
 }
 
+/// Verifies a raw JWS signing input and detached signature against a public JWK
+/// (`EdDSA`, `ES256`, `ES384`, `RS256/384/512`, or `PS256/384/512`).
+///
+/// # Errors
+/// Returns a static error string when signature verification or JWK parsing fails.
+pub(crate) fn verify_jwk_raw_signature(
+    alg: &str,
+    jwk: &Value,
+    signing_input: &[u8],
+    sig: &[u8],
+) -> Result<(), &'static str> {
+    if jwk.get("d").is_some() {
+        return Err("JWK must not contain private key parameter 'd'");
+    }
+    let obj = jwk.as_object().ok_or("JWK must be a JSON object")?;
+    let kty = obj.get("kty").and_then(Value::as_str).unwrap_or("");
+    let crv = obj.get("crv").and_then(Value::as_str).unwrap_or("");
+    match alg {
+        "EdDSA" => {
+            if kty != "OKP" || crv != "Ed25519" {
+                return Err("EdDSA requires OKP Ed25519 JWK");
+            }
+            let x = obj
+                .get("x")
+                .and_then(Value::as_str)
+                .ok_or("JWK missing x")?;
+            let x_bytes = URL_SAFE_NO_PAD
+                .decode(x.as_bytes())
+                .map_err(|_| "invalid JWK x")?;
+            let pk_arr: [u8; 32] = x_bytes.try_into().map_err(|_| "invalid Ed25519 key size")?;
+            let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr)
+                .map_err(|_| "invalid Ed25519 key")?;
+            let sig_arr: [u8; 64] = sig.try_into().map_err(|_| "invalid EdDSA signature")?;
+            let parsed_sig = Signature::from_bytes(&sig_arr);
+            vk.verify_strict(signing_input, &parsed_sig)
+                .map_err(|_| "EdDSA signature verification failed")?;
+        }
+        "ES256" => {
+            if kty != "EC" || crv != "P-256" {
+                return Err("ES256 requires EC P-256 JWK");
+            }
+            let (_, _, sec1) = decode_ec_uncompressed(obj, 32)?;
+            UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &sec1)
+                .verify(signing_input, sig)
+                .map_err(|_| "ES256 signature verification failed")?;
+        }
+        "ES384" => {
+            if kty != "EC" || crv != "P-384" {
+                return Err("ES384 requires EC P-384 JWK");
+            }
+            let (_, _, sec1) = decode_ec_uncompressed(obj, 48)?;
+            UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, &sec1)
+                .verify(signing_input, sig)
+                .map_err(|_| "ES384 signature verification failed")?;
+        }
+        "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => {
+            if kty != "RSA" {
+                return Err("RSA signature requires RSA JWK");
+            }
+            let rsa = decode_rsa_components(obj)?;
+            let der = encode_rsa_spki_pkcs1_der(&rsa.n_bytes, &rsa.e_bytes);
+            let rsa_alg = match alg {
+                "RS256" => &RSA_PKCS1_2048_8192_SHA256,
+                "RS384" => &RSA_PKCS1_2048_8192_SHA384,
+                "RS512" => &RSA_PKCS1_2048_8192_SHA512,
+                "PS256" => &RSA_PSS_2048_8192_SHA256,
+                "PS384" => &RSA_PSS_2048_8192_SHA384,
+                "PS512" => &RSA_PSS_2048_8192_SHA512,
+                _ => return Err("unsupported JWS algorithm"),
+            };
+            UnparsedPublicKey::new(rsa_alg, &der)
+                .verify(signing_input, sig)
+                .map_err(|_| "RSA signature verification failed")?;
+        }
+        _ => return Err("unsupported JWS algorithm"),
+    }
+    Ok(())
+}
+
 /// Verifies a compact JWS signature against a public JWK (`EdDSA`, `ES256`, `ES384`, or `RS256`).
 ///
 /// # Errors
@@ -952,10 +1043,6 @@ pub fn verify_jws_with_jwk(
     jwk: &Value,
     expected_algs: &[&str],
 ) -> Result<(Value, Value), &'static str> {
-    if jwk.get("d").is_some() {
-        return Err("JWK must not contain private key parameter 'd'");
-    }
-    let obj = jwk.as_object().ok_or("JWK must be a JSON object")?;
     let mut parts = compact_jwt.split('.');
     let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -982,60 +1069,7 @@ pub fn verify_jws_with_jwk(
         .map_err(|_| "invalid JWS signature encoding")?;
     let signing_input = format!("{header_b64}.{payload_b64}");
 
-    let kty = obj.get("kty").and_then(Value::as_str).unwrap_or("");
-    let crv = obj.get("crv").and_then(Value::as_str).unwrap_or("");
-    match alg {
-        "EdDSA" => {
-            if kty != "OKP" || crv != "Ed25519" {
-                return Err("EdDSA requires OKP Ed25519 JWK");
-            }
-            let x = obj
-                .get("x")
-                .and_then(Value::as_str)
-                .ok_or("JWK missing x")?;
-            let x_bytes = URL_SAFE_NO_PAD
-                .decode(x.as_bytes())
-                .map_err(|_| "invalid JWK x")?;
-            let pk_arr: [u8; 32] = x_bytes.try_into().map_err(|_| "invalid Ed25519 key size")?;
-            let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr)
-                .map_err(|_| "invalid Ed25519 key")?;
-            let sig_arr: [u8; 64] = sig_bytes
-                .try_into()
-                .map_err(|_| "invalid EdDSA signature")?;
-            let sig = Signature::from_bytes(&sig_arr);
-            vk.verify(signing_input.as_bytes(), &sig)
-                .map_err(|_| "EdDSA signature verification failed")?;
-        }
-        "ES256" => {
-            if kty != "EC" || crv != "P-256" {
-                return Err("ES256 requires EC P-256 JWK");
-            }
-            let (_, _, sec1) = decode_ec_uncompressed(obj, 32)?;
-            UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &sec1)
-                .verify(signing_input.as_bytes(), &sig_bytes)
-                .map_err(|_| "ES256 signature verification failed")?;
-        }
-        "ES384" => {
-            if kty != "EC" || crv != "P-384" {
-                return Err("ES384 requires EC P-384 JWK");
-            }
-            let (_, _, sec1) = decode_ec_uncompressed(obj, 48)?;
-            UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, &sec1)
-                .verify(signing_input.as_bytes(), &sig_bytes)
-                .map_err(|_| "ES384 signature verification failed")?;
-        }
-        "RS256" => {
-            if kty != "RSA" {
-                return Err("RS256 requires RSA JWK");
-            }
-            let rsa = decode_rsa_components(obj)?;
-            let der = encode_rsa_spki_pkcs1_der(&rsa.n_bytes, &rsa.e_bytes);
-            UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &der)
-                .verify(signing_input.as_bytes(), &sig_bytes)
-                .map_err(|_| "RS256 signature verification failed")?;
-        }
-        _ => return Err("unsupported JWS algorithm"),
-    }
+    verify_jwk_raw_signature(alg, jwk, signing_input.as_bytes(), &sig_bytes)?;
 
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64.as_bytes())

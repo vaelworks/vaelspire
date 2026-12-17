@@ -1,66 +1,70 @@
 <script lang="ts">
-	import { base } from '$app/paths';
+	import { resolve } from '$app/paths';
 	import { onMount } from 'svelte';
+	import KeyRoundIcon from '@lucide/svelte/icons/key-round';
 	import {
-		createApiKey,
-		eraseOwnAccount,
-		exportOwnGdprData,
-		getCurrentSession,
-		listAgentSessions,
-		listApiKeys,
-		listSessions,
+		changeEmail,
+		changePassword,
+		getDiscovery,
+		getPortalMe,
 		passkeyRegisterBegin,
 		passkeyRegisterFinish,
-		revokeAgentSession,
-		revokeApiKey,
-		revokeSession,
-		type AgentSessionGrant,
-		type ApiKeyInfo,
-		type SessionInfo
+		requestEmailVerification,
+		verifyEmail,
+		type DiscoveryDoc,
+		type PortalMe
 	} from '$lib/api';
 	import { createBrowserPasskey, isWebAuthnSupported } from '$lib/passkey';
+	import { formatTier } from '$lib/format';
+	import { Alert, AlertDescription } from '$lib/components/ui/alert/index.js';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import {
+		Card,
+		CardContent,
+		CardDescription,
+		CardFooter,
+		CardHeader,
+		CardTitle
+	} from '$lib/components/ui/card/index.js';
+	import { Input } from '$lib/components/ui/input/index.js';
+	import { Label } from '$lib/components/ui/label/index.js';
+	import { Separator } from '$lib/components/ui/separator/index.js';
 
-	let currentSession = $state<SessionInfo | null>(null);
-	let sessions = $state<SessionInfo[]>([]);
-	let apiKeys = $state<ApiKeyInfo[]>([]);
-	let agentSessions = $state<AgentSessionGrant[]>([]);
+	let me = $state<PortalMe | null>(null);
+	let discovery = $state<DiscoveryDoc | null>(null);
 	let loading = $state(true);
+	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let notice = $state<string | null>(null);
+	let currentPassword = $state('');
+	let newPassword = $state('');
+	let newEmail = $state('');
+	let verifyToken = $state('');
+	let accountBusy = $state(false);
 
-	let keyName = $state('');
-	let keyScopes = $state('read write');
-	let newlyIssuedToken = $state<string | null>(null);
-	let gdprExportJson = $state<string | null>(null);
-	let busy = $state(false);
-
-	async function loadAll() {
+	async function loadSecurity() {
 		loading = true;
 		error = null;
 		try {
-			currentSession = await getCurrentSession();
-			if (currentSession) {
-				const [s, k, a] = await Promise.all([
-					listSessions(),
-					listApiKeys(),
-					listAgentSessions().catch(() => [])
-				]);
-				sessions = s;
-				apiKeys = k;
-				agentSessions = a;
-			}
+			const [profile, disc] = await Promise.all([getPortalMe(), getDiscovery()]);
+			me = profile;
+			discovery = disc;
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Failed to load account security data';
+			error = e instanceof Error ? e.message : 'Failed to load account security settings';
 		} finally {
 			loading = false;
 		}
 	}
 
-	onMount(() => {
-		loadAll();
-	});
+	onMount(loadSecurity);
+
+	const passkeyEnabled = $derived(discovery?.passkey?.enabled === true);
 
 	async function handleRegisterPasskey() {
+		if (!passkeyEnabled) {
+			error = 'Passkeys are disabled on this server.';
+			return;
+		}
 		if (!isWebAuthnSupported()) {
 			error = 'WebAuthn / Passkeys are not supported in this browser.';
 			return;
@@ -69,11 +73,9 @@
 		error = null;
 		notice = null;
 		try {
-			const rpId = window.location.hostname;
-			const origin = window.location.origin;
-			const challenge = await passkeyRegisterBegin(rpId, origin);
+			const challenge = await passkeyRegisterBegin();
 			const credential = await createBrowserPasskey(challenge);
-			await passkeyRegisterFinish(rpId, origin, credential);
+			await passkeyRegisterFinish(credential);
 			notice = 'Passkey registered successfully for this account.';
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Passkey registration failed';
@@ -82,303 +84,256 @@
 		}
 	}
 
-	async function handleGdprExport() {
-		error = null;
-		try {
-			const bundle = await exportOwnGdprData();
-			gdprExportJson = JSON.stringify(bundle, null, 2);
-		} catch (e) {
-			error = e instanceof Error ? e.message : 'GDPR export failed';
-		}
-	}
-
-	async function handleGdprErase() {
-		if (!confirm('Permanently anonymize your personal data (GDPR Right to Erasure) and revoke all sessions?')) {
-			return;
-		}
-		error = null;
-		try {
-			await eraseOwnAccount();
-			window.location.href = `${base}/login`;
-		} catch (e) {
-			error = e instanceof Error ? e.message : 'Account erasure failed';
-		}
-	}
-
-	async function handleRevokeAgentSession(id: string) {
-		error = null;
-		try {
-			await revokeAgentSession(id);
-			await loadAll();
-		} catch (e) {
-			error = e instanceof Error ? e.message : 'Failed to revoke agent session';
-		}
-	}
-
-	async function handleRevokeSession(id: string) {
-		try {
-			await revokeSession(id);
-			await loadAll();
-		} catch (e) {
-			error = e instanceof Error ? e.message : 'Could not revoke session';
-		}
-	}
-
-	async function handleCreateKey(event: SubmitEvent) {
+	async function handleChangePassword(event: SubmitEvent) {
 		event.preventDefault();
-		busy = true;
+		accountBusy = true;
 		error = null;
-		newlyIssuedToken = null;
+		notice = null;
 		try {
-			const scopes = keyScopes
-				.split(/[\s,]+/)
-				.map((s) => s.trim())
-				.filter(Boolean);
-			const res = await createApiKey(keyName.trim() || 'cli-key', scopes);
-			newlyIssuedToken = res.token ?? res.key ?? res.secret ?? null;
-			keyName = '';
-			await loadAll();
+			await changePassword(currentPassword, newPassword);
+			currentPassword = '';
+			newPassword = '';
+			notice = 'Password updated successfully.';
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Could not create API key';
+			error = e instanceof Error ? e.message : 'Failed to update password';
 		} finally {
-			busy = false;
+			accountBusy = false;
 		}
 	}
 
-	async function handleRevokeKey(id: string) {
+	async function handleChangeEmail(event: SubmitEvent) {
+		event.preventDefault();
+		if (!newEmail.trim()) return;
+		accountBusy = true;
+		error = null;
+		notice = null;
 		try {
-			await revokeApiKey(id);
-			await loadAll();
+			await changeEmail(newEmail.trim());
+			notice = `Account email updated to ${newEmail.trim()}.`;
+			newEmail = '';
+			await loadSecurity();
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Could not revoke API key';
+			error = e instanceof Error ? e.message : 'Failed to update email';
+		} finally {
+			accountBusy = false;
+		}
+	}
+
+	async function handleSendVerification() {
+		if (!me?.user.email) return;
+		accountBusy = true;
+		error = null;
+		notice = null;
+		try {
+			await requestEmailVerification(me.user.email);
+			notice = `Verification code sent to ${me.user.email}.`;
+		} catch (e) {
+			error = e instanceof Error ? e.message : 'Failed to send verification code';
+		} finally {
+			accountBusy = false;
+		}
+	}
+
+	async function handleVerifyEmail(event: SubmitEvent) {
+		event.preventDefault();
+		if (!verifyToken.trim()) return;
+		accountBusy = true;
+		error = null;
+		notice = null;
+		try {
+			await verifyEmail(verifyToken.trim());
+			verifyToken = '';
+			notice = 'Email address verified.';
+		} catch (e) {
+			error = e instanceof Error ? e.message : 'Email verification failed';
+		} finally {
+			accountBusy = false;
 		}
 	}
 </script>
 
-<div class="space-y-8">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-2xl font-bold text-[#fafaf9]">Account Security, Passkeys &amp; GDPR</h1>
-			<p class="text-sm text-[#a8a29e]">
-				Register hardware/platform Passkeys (WebAuthn), manage sliding sessions, mint <code class="text-[#fde68a]">vsp_</code> API keys, or exercise GDPR data rights.
-			</p>
-		</div>
-		<button type="button" onclick={loadAll} class="vs-btn-secondary text-xs">Refresh</button>
+<div class="space-y-6">
+	<div>
+		<h1 class="text-2xl font-bold text-foreground">Security &amp; Passkeys</h1>
+		<p class="mt-1 text-sm text-muted-foreground">
+			Manage hardware security keys and inspect your current access posture.
+		</p>
 	</div>
 
 	{#if error}
-		<div class="rounded-lg border border-[#dc2626]/50 bg-[#dc2626]/12 px-4 py-3 text-sm text-[#fca5a5]">
-			{error}
-		</div>
+		<Alert variant="destructive">
+			<AlertDescription>{error}</AlertDescription>
+		</Alert>
 	{/if}
 	{#if notice}
-		<div class="rounded-lg border border-[#10b981]/50 bg-[#10b981]/12 px-4 py-3 text-sm text-[#6ee7b7]">
-			{notice}
-		</div>
+		<Alert variant="success" role="status">
+			<AlertDescription>{notice}</AlertDescription>
+		</Alert>
 	{/if}
 
 	{#if loading}
-		<div class="vs-card p-6 text-sm text-[#a8a29e]">Loading account security state...</div>
-	{:else if !currentSession}
-		<div class="vs-card p-6 space-y-3">
-			<p class="text-sm text-[#d6d3d1]">Sign in to view your sessions, register Passkeys, and issue API keys.</p>
-			<a href="{base}/login?next={encodeURIComponent(`${base}/account`)}" class="vs-btn-primary text-sm">
-				Sign In
-			</a>
-		</div>
+		<Card role="status" aria-busy="true">
+			<CardContent class="text-sm text-muted-foreground">Loading security settings...</CardContent>
+		</Card>
 	{:else}
-		<section class="vs-card p-6 flex flex-wrap items-center justify-between gap-4">
-			<div>
-				<h2 class="text-lg font-semibold text-[#fde68a]">Passkeys (WebAuthn / FIDO2)</h2>
-				<p class="text-xs text-[#a8a29e]">
-					Bind Touch ID, Windows Hello, or a hardware security key directly to your account for phishing-resistant login.
-				</p>
-			</div>
-			<button type="button" disabled={busy} onclick={handleRegisterPasskey} class="vs-btn-primary text-xs">
-				Register New Passkey
-			</button>
-		</section>
+		<Card>
+			<CardHeader class="flex-row flex-wrap items-center justify-between gap-4">
+				<div class="max-w-xl space-y-1">
+					<CardTitle class="text-[var(--vael-accent-text)]">Passkeys (WebAuthn / FIDO2)</CardTitle>
+					{#if passkeyEnabled}
+						<CardDescription>
+							Register Touch ID, Windows Hello, or a hardware security key to sign in without a
+							password.
+						</CardDescription>
+						{#if discovery?.passkey?.rp_id}
+							<p class="text-xs text-muted-foreground">
+								Relying Party ID: {discovery.passkey.rp_id}
+							</p>
+						{/if}
+					{:else}
+						<CardDescription>
+							Passkey registration is not enabled for this server. Sign in using your password or
+							organization single sign-on.
+						</CardDescription>
+					{/if}
+				</div>
 
-		<section class="vs-card p-6 space-y-4">
-			<div class="flex items-center justify-between">
-				<h2 class="text-lg font-semibold text-[#fde68a]">Active Sessions ({sessions.length})</h2>
-				<span class="font-mono text-xs text-[#a8a29e]">User: {currentSession.user_id}</span>
-			</div>
+				<Button disabled={busy || !passkeyEnabled} onclick={handleRegisterPasskey}>
+					<KeyRoundIcon class="size-4" aria-hidden="true" />
+					<span>
+						{passkeyEnabled
+							? busy
+								? 'Registering...'
+								: 'Register New Passkey'
+							: 'Passkeys Disabled'}
+					</span>
+				</Button>
+			</CardHeader>
+		</Card>
 
-			<div class="overflow-x-auto">
-				<table class="w-full text-left text-sm">
-					<thead class="border-b border-[#292524] text-xs uppercase text-[#a8a29e]">
-						<tr>
-							<th class="py-2 pr-4">Session ID</th>
-							<th class="py-2 pr-4">Expires</th>
-							<th class="py-2 text-right">Action</th>
-						</tr>
-					</thead>
-					<tbody class="divide-y divide-[#292524]/70">
-						{#each sessions as s}
-							<tr>
-								<td class="py-3 pr-4 font-mono text-xs text-[#e7e5e4]">
-									{s.id}
-									{#if s.id === currentSession.id}
-										<span class="ml-2 rounded bg-[#10b981]/15 px-1.5 py-0.5 text-[10px] font-sans font-semibold text-[#6ee7b7]">
-											Current
-										</span>
-									{/if}
-								</td>
-								<td class="py-3 pr-4 text-xs text-[#a8a29e]">{s.expires_at}</td>
-								<td class="py-3 text-right">
-									<button
-										type="button"
-										onclick={() => handleRevokeSession(s.id)}
-										class="vs-btn-danger text-xs"
-									>
-										Revoke
-									</button>
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-		</section>
-
-		<section class="vs-card p-6 space-y-5">
-			<div>
-				<h2 class="text-lg font-semibold text-[#fde68a]">Personal &amp; Service API Keys</h2>
-				<p class="text-xs text-[#a8a29e]">
-					Keys are hashed with keyed BLAKE3 at rest. The plaintext token is revealed once upon creation.
-				</p>
-			</div>
-
-			{#if newlyIssuedToken}
-				<div class="rounded-lg border border-[#10b981]/45 bg-[#10b981]/10 p-4 space-y-2">
-					<div class="text-xs font-semibold uppercase tracking-wider text-[#6ee7b7]">
-						Copy Now — Shown Once
+		{#if me}
+			<Card>
+				<CardHeader>
+					<CardTitle class="text-[var(--vael-accent-text)]">Account Access Summary</CardTitle>
+				</CardHeader>
+				<CardContent>
+					<div class="grid gap-4 text-sm sm:grid-cols-3">
+						<div>
+							<div class="text-xs text-muted-foreground">Signed-in Email</div>
+							<div class="mt-1 font-medium text-foreground">{me.user.email}</div>
+						</div>
+						<div>
+							<div class="text-xs text-muted-foreground">Privilege Tier</div>
+							<div class="mt-1 font-medium text-foreground">{formatTier(me.tier)}</div>
+						</div>
+						<div>
+							<div class="text-xs text-muted-foreground">Home Tenant</div>
+							<div class="mt-1 font-medium text-foreground">{me.home_tenant.slug}</div>
+						</div>
 					</div>
-					<code class="block break-all rounded bg-[#0c0a09] p-3 font-mono text-xs text-[#fde68a]">
-						{newlyIssuedToken}
-					</code>
-				</div>
-			{/if}
+				</CardContent>
+				<CardFooter class="flex-wrap gap-2">
+					<Button href={resolve('/account/sessions')} variant="outline" size="sm">
+						Sessions &amp; API Keys
+					</Button>
+					<Button href={resolve('/account/privacy')} variant="outline" size="sm">
+						GDPR Export &amp; Privacy
+					</Button>
+				</CardFooter>
+			</Card>
 
-			<form onsubmit={handleCreateKey} class="grid gap-3 sm:grid-cols-3">
-				<input
-					type="text"
-					bind:value={keyName}
-					placeholder="Key label (e.g. vaelsgard-ci)"
-					class="vs-input"
-					required
-				/>
-				<input
-					type="text"
-					bind:value={keyScopes}
-					placeholder="Scopes (space separated)"
-					class="vs-input"
-				/>
-				<button type="submit" disabled={busy} class="vs-btn-primary">
-					{busy ? 'Issuing...' : 'Issue API Key'}
-				</button>
-			</form>
+			<div class="grid gap-6 lg:grid-cols-2">
+				<Card>
+					<CardHeader>
+						<CardTitle class="text-[var(--vael-accent-text)]">Change Password</CardTitle>
+						<CardDescription>Rotate your local account password.</CardDescription>
+					</CardHeader>
+					<CardContent>
+						<form onsubmit={handleChangePassword} class="space-y-3">
+							<div class="space-y-1.5">
+								<Label for="acct-cur-pw">Current Password</Label>
+								<Input
+									id="acct-cur-pw"
+									type="password"
+									required
+									autocomplete="current-password"
+									bind:value={currentPassword}
+									placeholder="Current password"
+								/>
+							</div>
+							<div class="space-y-1.5">
+								<Label for="acct-new-pw">New Password</Label>
+								<Input
+									id="acct-new-pw"
+									type="password"
+									required
+									minlength={8}
+									autocomplete="new-password"
+									bind:value={newPassword}
+									placeholder="At least 8 characters"
+								/>
+							</div>
+							<Button type="submit" size="sm" disabled={accountBusy}>
+								{accountBusy ? 'Updating...' : 'Update Password'}
+							</Button>
+						</form>
+					</CardContent>
+				</Card>
 
-			{#if apiKeys.length === 0}
-				<p class="text-xs text-[#a8a29e]">No active API keys yet.</p>
-			{:else}
-				<div class="overflow-x-auto">
-					<table class="w-full text-left text-sm">
-						<thead class="border-b border-[#292524] text-xs uppercase text-[#a8a29e]">
-							<tr>
-								<th class="py-2 pr-4">ID</th>
-								<th class="py-2 pr-4">Label</th>
-								<th class="py-2 text-right">Action</th>
-							</tr>
-						</thead>
-						<tbody class="divide-y divide-[#292524]/70">
-							{#each apiKeys as key}
-								<tr>
-									<td class="py-2.5 pr-4 font-mono text-xs text-[#e7e5e4]">{key.id}</td>
-									<td class="py-2.5 pr-4 text-xs text-[#d6d3d1]">{key.name ?? 'unnamed'}</td>
-									<td class="py-2.5 text-right">
-										<button
-											type="button"
-											onclick={() => handleRevokeKey(key.id)}
-											class="vs-btn-danger text-xs"
-										>
-											Revoke
-										</button>
-									</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
-			{/if}
-		</section>
-
-		<section class="vs-card p-6 space-y-4">
-			<div>
-				<h2 class="text-lg font-semibold text-[#fde68a]">Delegated Agent Sessions ({agentSessions.length})</h2>
-				<p class="text-xs text-[#a8a29e]">
-					Ephemeral session-scoped grants approved for CLI tools and local AI agents. Revoking kills downstream agent tokens immediately.
-				</p>
+				<Card>
+					<CardHeader>
+						<CardTitle class="text-[var(--vael-accent-text)]">
+							Email Address &amp; Verification
+						</CardTitle>
+						<CardDescription>
+							Update your email or verify ownership with a mailed code.
+						</CardDescription>
+					</CardHeader>
+					<CardContent class="space-y-4">
+						<form onsubmit={handleChangeEmail} class="space-y-2">
+							<Label for="acct-new-email">New Email Address</Label>
+							<div class="flex gap-2">
+								<Input
+									id="acct-new-email"
+									type="email"
+									required
+									bind:value={newEmail}
+									placeholder={me.user.email}
+									class="flex-1"
+								/>
+								<Button type="submit" variant="outline" size="sm" disabled={accountBusy}>
+									Update
+								</Button>
+							</div>
+						</form>
+						<Separator />
+						<div class="space-y-2">
+							<div class="flex items-center justify-between gap-2">
+								<span class="text-xs text-muted-foreground">Verify {me.user.email}</span>
+								<Button
+									variant="outline"
+									size="sm"
+									disabled={accountBusy}
+									onclick={handleSendVerification}
+								>
+									Send Verification Code
+								</Button>
+							</div>
+							<form onsubmit={handleVerifyEmail} class="flex gap-2">
+								<Label for="acct-verify-tok" class="sr-only">Verification code</Label>
+								<Input
+									id="acct-verify-tok"
+									type="text"
+									bind:value={verifyToken}
+									placeholder="Paste emailed verification code"
+									class="flex-1"
+								/>
+								<Button type="submit" size="sm" disabled={accountBusy}>Verify</Button>
+							</form>
+						</div>
+					</CardContent>
+				</Card>
 			</div>
-			{#if agentSessions.length === 0}
-				<p class="text-xs text-[#a8a29e]">No delegated agent sessions yet.</p>
-			{:else}
-				<div class="overflow-x-auto">
-					<table class="w-full text-left text-sm">
-						<thead class="border-b border-[#292524] text-xs uppercase text-[#a8a29e]">
-							<tr>
-								<th class="py-2 pr-4">Agent / Client</th>
-								<th class="py-2 pr-4">Label &amp; Resource</th>
-								<th class="py-2 pr-4">Expires</th>
-								<th class="py-2 text-right">Action</th>
-							</tr>
-						</thead>
-						<tbody class="divide-y divide-[#292524]/70">
-							{#each agentSessions as grant}
-								<tr>
-									<td class="py-2.5 pr-4 font-mono text-xs text-[#fde68a]">{grant.client_id}</td>
-									<td class="py-2.5 pr-4 text-xs text-[#d6d3d1]">
-										{grant.label || 'session-grant'} · <span class="font-mono text-[#a8a29e]">{grant.resource || grant.scope}</span>
-									</td>
-									<td class="py-2.5 pr-4 text-xs text-[#a8a29e]">
-										{grant.revoked_at ? `revoked (${grant.revoked_at})` : grant.expires_at}
-									</td>
-									<td class="py-2.5 text-right">
-										{#if !grant.revoked_at}
-											<button type="button" onclick={() => handleRevokeAgentSession(grant.id)} class="vs-btn-danger text-xs">
-												Revoke
-											</button>
-										{/if}
-									</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
-			{/if}
-		</section>
-
-		<section class="vs-card p-6 space-y-4">
-			<div class="flex flex-wrap items-center justify-between gap-4">
-				<div>
-					<h2 class="text-lg font-semibold text-[#fde68a]">GDPR Privacy &amp; Data Rights</h2>
-					<p class="text-xs text-[#a8a29e]">
-						Download your portable JSON data bundle or request immediate PII erasure (append-only audit logs remain pseudonymous).
-					</p>
-				</div>
-				<div class="flex gap-2">
-					<button type="button" onclick={handleGdprExport} class="vs-btn-secondary text-xs">
-						Export My Data (JSON)
-					</button>
-					<button type="button" onclick={handleGdprErase} class="vs-btn-danger text-xs">
-						Erase My Account
-					</button>
-				</div>
-			</div>
-			{#if gdprExportJson}
-				<pre class="max-h-72 overflow-auto rounded-lg border border-[#292524] bg-[#0c0a09] p-4 font-mono text-xs text-[#fde68a]">{gdprExportJson}</pre>
-			{/if}
-		</section>
+		{/if}
 	{/if}
 </div>

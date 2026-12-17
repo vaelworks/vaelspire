@@ -1,6 +1,11 @@
 //! OIDC 1.0, OAuth 2.0 (`Ed25519` JWS), persistent client CRUD (`vs_oidc_client`),
 //! interactive authorization & consent endpoints, and `/oauth2/userinfo` RBAC claims.
 
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use laravel::axum::Json;
 use laravel::axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use laravel::axum::response::IntoResponse as _;
@@ -40,9 +45,11 @@ use crate::http_util::{
     parse_form_or_json, parse_json_body, query_params, require_admin, require_user,
     resolve_headers_auth, resolve_request_auth, resolve_user_email,
 };
+use crate::portal::ListQuery;
+use crate::proxy::validate_outbound_url;
 use crate::rbac::resolve_effective_access;
 use crate::security::AnomalyKind;
-use crate::state::VaelspireState;
+use crate::state::{PAR_TTL, PendingParRequest, VaelspireState};
 
 /// Reloads all persisted OIDC clients from `vs_oidc_client` into `oidc` at startup.
 ///
@@ -157,6 +164,54 @@ pub(crate) async fn persist_oidc_client(
     Ok(())
 }
 
+async fn save_client_backchannel_logout_uri(
+    pool: &dyn Pool,
+    tenant_id: Id,
+    client_id: &str,
+    logout_uri: &str,
+) -> Result<(), neotales_dbapi::DbError> {
+    let params = [
+        text_param(logout_uri)?,
+        text_param(client_id)?,
+        id_param(tenant_id)?,
+    ];
+    exec(
+        pool,
+        "UPDATE vs_oidc_client SET backchannel_logout_uri = ? WHERE client_id = ? AND tenant_id = ?",
+        &params,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn load_backchannel_logout_uris(pool: &dyn Pool, tenant_id: Id) -> BTreeMap<String, String> {
+    let Ok(tid_p) = id_param(tenant_id) else {
+        return BTreeMap::new();
+    };
+    let Ok(rows) = fetch_all(
+        pool,
+        "SELECT client_id, backchannel_logout_uri FROM vs_oidc_client WHERE tenant_id = ?",
+        &[tid_p],
+    )
+    .await
+    else {
+        return BTreeMap::new();
+    };
+    let mut map = BTreeMap::new();
+    for row in rows {
+        let Ok(cid) = row.read::<String>("client_id") else {
+            continue;
+        };
+        let uri = row
+            .read::<String>("backchannel_logout_uri")
+            .unwrap_or_default();
+        if !uri.trim().is_empty() {
+            map.insert(cid, uri);
+        }
+    }
+    map
+}
+
 pub(crate) async fn oidc_discovery(state: Inject<VaelspireState>) -> Response {
     let mut doc = json!(state.oidc.discovery());
     let base_issuer = state.config.issuer_url.trim_end_matches('/');
@@ -164,6 +219,8 @@ pub(crate) async fn oidc_discovery(state: Inject<VaelspireState>) -> Response {
         &state.config.routes.oidc_prefix,
         "/oauth2/device_authorization",
     );
+    let par_path = join_route_path(&state.config.routes.oidc_prefix, "/oauth2/par");
+    let logout_path = join_route_path(&state.config.routes.oidc_prefix, "/oauth2/logout");
     let prm_path = join_route_path(
         &state.config.routes.oidc_prefix,
         "/.well-known/oauth-protected-resource",
@@ -172,6 +229,19 @@ pub(crate) async fn oidc_discovery(state: Inject<VaelspireState>) -> Response {
         obj.insert(
             "device_authorization_endpoint".to_owned(),
             json!(format!("{base_issuer}{dev_path}")),
+        );
+        obj.insert(
+            "pushed_authorization_request_endpoint".to_owned(),
+            json!(format!("{base_issuer}{par_path}")),
+        );
+        obj.insert("backchannel_logout_supported".to_owned(), json!(true));
+        obj.insert(
+            "backchannel_logout_session_supported".to_owned(),
+            json!(true),
+        );
+        obj.insert(
+            "end_session_endpoint".to_owned(),
+            json!(format!("{base_issuer}{logout_path}")),
         );
         obj.insert(
             "protected_resource_metadata".to_owned(),
@@ -286,38 +356,84 @@ pub(crate) fn match_registered_redirect_uri(
     None
 }
 
-pub(crate) async fn oidc_authorize_get(
+#[derive(Deserialize)]
+struct ParRequestBody {
+    #[serde(default)]
+    response_type: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    client_assertion_type: Option<String>,
+    #[serde(default)]
+    client_assertion: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    code_challenge: Option<String>,
+    #[serde(default)]
+    code_challenge_method: Option<String>,
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default)]
+    dpop_jkt: Option<String>,
+    #[serde(default)]
+    request_uri: Option<String>,
+}
+
+/// RFC 9126 Pushed Authorization Request endpoint (`POST /oauth2/par`).
+pub(crate) async fn oidc_par(
     state: Inject<VaelspireState>,
     auth: Inject<VaelAuth>,
     dbapi: Inject<DbapiManager>,
     request: Request,
 ) -> Response {
-    let params = query_params(&request);
-    if params.get("response_type").map(String::as_str) != Some("code") {
-        return oidc_error_response(&state, OidcError::InvalidRequest);
-    }
-    let (Some(client_id), Some(redirect_uri)) = (
-        params.get("client_id").cloned(),
-        params.get("redirect_uri").cloned(),
-    ) else {
-        return oidc_error_response(&state, OidcError::InvalidRequest);
-    };
-    let scope = params
-        .get("scope")
-        .cloned()
-        .unwrap_or_else(|| "openid".to_owned());
-    let state_param = params.get("state").cloned();
-    let wants_html = request
-        .header(header::ACCEPT)
-        .is_some_and(|v| v.contains("text/html"));
-
-    let pool = dbapi.default_pool().ok();
+    let req_path = request.uri().path().to_owned();
+    let basic = parse_basic_auth(request.header(header::AUTHORIZATION));
     let Ok(scoped) = resolve_headers_auth(&auth, request.headers()).await else {
         return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "tenant resolution failed",
         );
     };
+    let Ok(body) = parse_form_or_json::<ParRequestBody>(request).await else {
+        return oidc_error_response(&state, OidcError::InvalidRequest);
+    };
+    if body.request_uri.is_some() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "request_uri parameter is not permitted inside a PAR request",
+        );
+    }
+    if body.response_type.as_deref() != Some("code") {
+        return oidc_error_response(&state, OidcError::InvalidRequest);
+    }
+    let Some(redirect_uri) = body
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return oidc_error_response(&state, OidcError::InvalidRequest);
+    };
+
+    let client_id_hint = basic
+        .as_ref()
+        .map(|(cid, _)| cid.clone())
+        .or_else(|| body.client_id.clone());
+    let Some(client_id) = client_id_hint.filter(|s| !s.trim().is_empty()) else {
+        return oidc_error_response(&state, OidcError::InvalidClient);
+    };
+
+    let pool = dbapi.default_pool().ok();
     let (client, meta) = match resolve_active_client(
         &state,
         pool.as_deref(),
@@ -329,10 +445,200 @@ pub(crate) async fn oidc_authorize_get(
         Ok(v) => v,
         Err((err, _)) => return oidc_error_response(&state, err),
     };
+
+    if let Err(err) = authenticate_par_client(
+        &state,
+        pool.as_deref(),
+        scoped.tenant_id(),
+        &req_path,
+        &client_id,
+        &client,
+        &meta,
+        basic,
+        &body,
+    )
+    .await
+    {
+        return oidc_error_response(&state, err);
+    }
+
     if match_registered_redirect_uri(&client.redirect_uris, &redirect_uri).is_none() {
         return oidc_error_response(&state, OidcError::InvalidRequest);
     }
-    if let Some(raw_res) = params.get("resource").filter(|s| !s.trim().is_empty())
+    if client.require_pkce
+        && (body
+            .code_challenge
+            .as_deref()
+            .is_none_or(|c| c.trim().is_empty())
+            || body.code_challenge_method.as_deref() != Some("S256"))
+    {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "PKCE S256 code_challenge is required for this client",
+        );
+    }
+
+    mint_and_store_par_request(
+        &state,
+        scoped.tenant_id(),
+        client.client_id,
+        redirect_uri,
+        &meta.allowed_resources,
+        body,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PAR client auth forwards request metadata"
+)]
+async fn authenticate_par_client(
+    state: &VaelspireState,
+    pool: Option<&dyn Pool>,
+    tenant_id: Id,
+    req_path: &str,
+    client_id: &str,
+    client: &OidcClient,
+    meta: &OidcClientMeta,
+    basic: Option<(String, String)>,
+    body: &ParRequestBody,
+) -> Result<(), OidcError> {
+    // Authenticate confidential or private_key_jwt clients; allow public clients when `require_pkce`.
+    let has_assertion = body
+        .client_assertion_type
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && body
+            .client_assertion
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if client.is_confidential() || has_assertion {
+        let tok_body = TokenParamBody {
+            token: String::new(),
+            client_id: Some(client_id.to_owned()),
+            client_secret: body.client_secret.clone(),
+            client_assertion_type: body.client_assertion_type.clone(),
+            client_assertion: body.client_assertion.clone(),
+        };
+        authenticate_token_endpoint_client(state, pool, tenant_id, req_path, basic, &tok_body).await
+    } else if !meta.jwks_json.trim().is_empty() || !meta.jwks_uri.trim().is_empty() {
+        Err(OidcError::InvalidClient)
+    } else {
+        Ok(())
+    }
+}
+
+fn mint_and_store_par_request(
+    state: &VaelspireState,
+    tenant_id: Id,
+    client_id: String,
+    redirect_uri: String,
+    allowed_resources: &[String],
+    body: ParRequestBody,
+) -> Response {
+    let resource = if let Some(raw_res) = body.resource.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        match validate_resource_uri(
+            raw_res,
+            allowed_resources,
+            state.config.allow_insecure_upstream,
+        ) {
+            Ok(r) => Some(r),
+            Err(msg) => return fail(StatusCode::BAD_REQUEST, msg),
+        }
+    } else {
+        None
+    };
+    let dpop_jkt = if let Some(raw_jkt) = body.dpop_jkt.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        match validate_dpop_jkt(raw_jkt) {
+            Ok(j) => Some(j),
+            Err(msg) => return fail(StatusCode::BAD_REQUEST, msg),
+        }
+    } else {
+        None
+    };
+    let mut rand = [0_u8; 32];
+    if getrandom::fill(&mut rand).is_err() {
+        return oidc_error_response(state, OidcError::ServerError);
+    }
+    let request_uri = format!(
+        "urn:ietf:params:oauth:request_uri:{}",
+        URL_SAFE_NO_PAD.encode(rand)
+    );
+    let now = Instant::now();
+    state.insert_par_request(
+        request_uri.clone(),
+        PendingParRequest {
+            tenant_id,
+            client_id,
+            redirect_uri,
+            scope: body
+                .scope
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "openid".to_owned()),
+            state: body.state,
+            nonce: body.nonce,
+            code_challenge: body.code_challenge,
+            code_challenge_method: body.code_challenge_method,
+            resource,
+            dpop_jkt,
+            created_at: now,
+            expires_at: now + PAR_TTL,
+        },
+    );
+
+    Response::from_http(
+        (
+            StatusCode::CREATED,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({
+                "request_uri": request_uri,
+                "expires_in": PAR_TTL.as_secs(),
+            })),
+        )
+            .into_response(),
+    )
+}
+
+pub(crate) async fn oidc_authorize_get(
+    state: Inject<VaelspireState>,
+    auth: Inject<VaelAuth>,
+    dbapi: Inject<DbapiManager>,
+    request: Request,
+) -> Response {
+    let params = query_params(&request);
+    let wants_html = request
+        .header(header::ACCEPT)
+        .is_some_and(|v| v.contains("text/html"));
+
+    let pool = dbapi.default_pool().ok();
+    let Ok(scoped) = resolve_headers_auth(&auth, request.headers()).await else {
+        return fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tenant resolution failed",
+        );
+    };
+
+    let parsed = match parse_authorize_get_params(&state, &params, scoped.tenant_id()) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let (client, meta) = match resolve_active_client(
+        &state,
+        pool.as_deref(),
+        scoped.tenant_id(),
+        &parsed.client_id,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err((err, _)) => return oidc_error_response(&state, err),
+    };
+    if match_registered_redirect_uri(&client.redirect_uris, &parsed.redirect_uri).is_none() {
+        return oidc_error_response(&state, OidcError::InvalidRequest);
+    }
+    if let Some(raw_res) = parsed.raw_resource.as_deref()
         && let Err(msg) = validate_resource_uri(
             raw_res,
             &meta.allowed_resources,
@@ -341,7 +647,7 @@ pub(crate) async fn oidc_authorize_get(
     {
         return fail(StatusCode::BAD_REQUEST, msg);
     }
-    let dpop_jkt = if let Some(raw_jkt) = params.get("dpop_jkt").filter(|s| !s.trim().is_empty()) {
+    let dpop_jkt = if let Some(raw_jkt) = parsed.raw_dpop_jkt.as_deref() {
         match validate_dpop_jkt(raw_jkt) {
             Ok(j) => Some(j),
             Err(msg) => return fail(StatusCode::BAD_REQUEST, msg),
@@ -372,12 +678,85 @@ pub(crate) async fn oidc_authorize_get(
         wants_html,
         &client.client_id,
         &client.name,
-        &redirect_uri,
-        &scope,
-        state_param.as_deref(),
-        params.get("resource").map(String::as_str),
+        &parsed.redirect_uri,
+        &parsed.scope,
+        parsed.state_param.as_deref(),
+        parsed.nonce.as_deref(),
+        parsed.code_challenge.as_deref(),
+        parsed.code_challenge_method.as_deref(),
+        parsed.raw_resource.as_deref(),
         dpop_jkt.as_deref(),
     )
+}
+
+struct ParsedAuthzParams {
+    client_id: String,
+    redirect_uri: String,
+    scope: String,
+    state_param: Option<String>,
+    nonce: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+    raw_resource: Option<String>,
+    raw_dpop_jkt: Option<String>,
+}
+
+fn parse_authorize_get_params(
+    state: &VaelspireState,
+    params: &BTreeMap<String, String>,
+    tenant_id: Id,
+) -> Result<ParsedAuthzParams, Response> {
+    if let Some(req_uri) = params.get("request_uri").filter(|s| !s.trim().is_empty()) {
+        let Some(cid) = params.get("client_id").filter(|s| !s.trim().is_empty()) else {
+            return Err(oidc_error_response(state, OidcError::InvalidRequest));
+        };
+        let Some(par) = state.take_par_request(req_uri.trim()) else {
+            return Err(oidc_error_response(state, OidcError::InvalidRequest));
+        };
+        if par.client_id != cid.trim() || par.tenant_id != tenant_id {
+            return Err(oidc_error_response(state, OidcError::InvalidRequest));
+        }
+        return Ok(ParsedAuthzParams {
+            client_id: par.client_id,
+            redirect_uri: par.redirect_uri,
+            scope: par.scope,
+            state_param: par.state,
+            nonce: par.nonce,
+            code_challenge: par.code_challenge,
+            code_challenge_method: par.code_challenge_method,
+            raw_resource: par.resource,
+            raw_dpop_jkt: par.dpop_jkt,
+        });
+    }
+    if params.get("response_type").map(String::as_str) != Some("code") {
+        return Err(oidc_error_response(state, OidcError::InvalidRequest));
+    }
+    let (Some(client_id), Some(redirect_uri)) = (
+        params.get("client_id").cloned(),
+        params.get("redirect_uri").cloned(),
+    ) else {
+        return Err(oidc_error_response(state, OidcError::InvalidRequest));
+    };
+    Ok(ParsedAuthzParams {
+        client_id,
+        redirect_uri,
+        scope: params
+            .get("scope")
+            .cloned()
+            .unwrap_or_else(|| "openid".to_owned()),
+        state_param: params.get("state").cloned(),
+        nonce: params.get("nonce").cloned(),
+        code_challenge: params.get("code_challenge").cloned(),
+        code_challenge_method: params.get("code_challenge_method").cloned(),
+        raw_resource: params
+            .get("resource")
+            .filter(|s| !s.trim().is_empty())
+            .cloned(),
+        raw_dpop_jkt: params
+            .get("dpop_jkt")
+            .filter(|s| !s.trim().is_empty())
+            .cloned(),
+    })
 }
 
 fn authorize_login_required(
@@ -427,6 +806,9 @@ fn authorize_consent_required(
     redirect_uri: &str,
     scope: &str,
     state_param: Option<&str>,
+    nonce: Option<&str>,
+    code_challenge: Option<&str>,
+    code_challenge_method: Option<&str>,
     resource: Option<&str>,
     dpop_jkt: Option<&str>,
 ) -> Response {
@@ -437,11 +819,41 @@ fn authorize_consent_required(
         } else {
             format!("{ui_prefix}/consent")
         };
-        let q = request.uri().query().unwrap_or("");
-        let loc = if q.is_empty() {
-            consent_path
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        let used_par = request
+            .uri()
+            .query()
+            .is_some_and(|q| q.contains("request_uri="));
+        let loc = if used_par {
+            ser.append_pair("client_id", client_id);
+            ser.append_pair("redirect_uri", redirect_uri);
+            ser.append_pair("scope", scope);
+            if let Some(st) = state_param {
+                ser.append_pair("state", st);
+            }
+            if let Some(n) = nonce {
+                ser.append_pair("nonce", n);
+            }
+            if let Some(cc) = code_challenge {
+                ser.append_pair("code_challenge", cc);
+            }
+            if let Some(ccm) = code_challenge_method {
+                ser.append_pair("code_challenge_method", ccm);
+            }
+            if let Some(r) = resource {
+                ser.append_pair("resource", r);
+            }
+            if let Some(j) = dpop_jkt {
+                ser.append_pair("dpop_jkt", j);
+            }
+            format!("{consent_path}?{}", ser.finish())
         } else {
-            format!("{consent_path}?{q}")
+            let q = request.uri().query().unwrap_or("");
+            if q.is_empty() {
+                consent_path
+            } else {
+                format!("{consent_path}?{q}")
+            }
         };
         if let Ok(hv) = HeaderValue::from_str(&loc) {
             return Response::from_http(
@@ -456,6 +868,9 @@ fn authorize_consent_required(
         "redirect_uri": redirect_uri,
         "scope": scope,
         "state": state_param,
+        "nonce": nonce,
+        "code_challenge": code_challenge,
+        "code_challenge_method": code_challenge_method,
         "resource": resource,
         "dpop_jkt": dpop_jkt,
     }))
@@ -1125,6 +1540,28 @@ fn dpop_nonce_challenge_response(state: &VaelspireState, nonce: &str) -> Respons
     )
 }
 
+fn userinfo_unauthorized(state: &VaelspireState, invalid_token: bool) -> Response {
+    let prm = protected_resource_metadata_url(state);
+    let header_val = if invalid_token {
+        format!("Bearer resource_metadata=\"{prm}\", error=\"invalid_token\"")
+    } else {
+        format!("Bearer resource_metadata=\"{prm}\"")
+    };
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(wa) = HeaderValue::from_str(&header_val) {
+        resp_headers.insert(header::WWW_AUTHENTICATE, wa);
+    }
+    Response::from_http(
+        (
+            StatusCode::UNAUTHORIZED,
+            resp_headers,
+            Json(json!({ "error": "invalid_token" })),
+        )
+            .into_response(),
+    )
+}
+
 pub(crate) async fn oidc_userinfo(
     state: Inject<VaelspireState>,
     auth: Inject<VaelAuth>,
@@ -1132,7 +1569,7 @@ pub(crate) async fn oidc_userinfo(
     request: Request,
 ) -> Response {
     let Some((auth_scheme, token)) = extract_auth_token(request.headers()) else {
-        return oidc_error_response(&state, OidcError::InvalidToken);
+        return userinfo_unauthorized(&state, false);
     };
     let pool = dbapi.default_pool().ok();
     if auth_scheme == "Bearer"
@@ -1140,7 +1577,7 @@ pub(crate) async fn oidc_userinfo(
     {
         let token_tenant_id = match info.tenant_id.as_deref().map(Id::parse_str) {
             Some(Ok(tid)) => tid,
-            Some(Err(_)) => return oidc_error_response(&state, OidcError::InvalidToken),
+            Some(Err(_)) => return userinfo_unauthorized(&state, true),
             None => match resolve_request_auth(&auth, &request).await {
                 Ok(scoped) => scoped.tenant_id(),
                 Err(_) => return oidc_error_response(&state, OidcError::ServerError),
@@ -1190,7 +1627,7 @@ pub(crate) async fn oidc_userinfo(
                     return dpop_nonce_challenge_response(&state, &nonce);
                 }
                 Err(DpopVerifyError::Invalid(_)) => {
-                    return oidc_error_response(&state, OidcError::InvalidToken);
+                    return userinfo_unauthorized(&state, true);
                 }
             }
             let token_tenant_id = claims
@@ -1218,7 +1655,217 @@ pub(crate) async fn oidc_userinfo(
                     .into_response(),
             )
         }
-        Err(err) => oidc_error_response(&state, err),
+        Err(_) => userinfo_unauthorized(&state, true),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct BackchannelLogoutBody {
+    #[serde(default)]
+    sub: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    sid: Option<String>,
+}
+
+/// OIDC Back-Channel Logout 1.0 endpoint (`POST /oauth2/logout`).
+///
+/// Authenticated users log themselves out across registered clients; administrators may specify
+/// `sub` / `user_id` to trigger tenant-scoped back-channel logout notifications.
+pub(crate) async fn oidc_backchannel_logout(
+    state: Inject<VaelspireState>,
+    auth: Inject<VaelAuth>,
+    dbapi: Inject<DbapiManager>,
+    request: Request,
+) -> Response {
+    let pool = dbapi.default_pool().ok();
+    let authed_user = authenticate_request(&auth, &request).await;
+    let Ok(scoped_auth) = resolve_headers_auth(&auth, request.headers()).await else {
+        return fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "tenant resolution failed",
+        );
+    };
+    let body: BackchannelLogoutBody = parse_form_or_json(request).await.unwrap_or_default();
+
+    let requested_sub = body
+        .sub
+        .as_deref()
+        .or(body.user_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (tenant_id, subject_id, caller_session_id) = match (authed_user, requested_sub) {
+        (Some((user, sess)), None) => (user.tenant_id, user.id, Some(sess)),
+        (Some((user, sess)), Some(target_sub)) => {
+            let Ok(target_uid) = Id::parse_str(target_sub) else {
+                return fail(StatusCode::BAD_REQUEST, "invalid sub/user_id");
+            };
+            if target_uid == user.id {
+                (user.tenant_id, target_uid, Some(sess))
+            } else if crate::http_util::user_is_admin(&scoped_auth, pool.as_deref(), &user).await {
+                (user.tenant_id, target_uid, None)
+            } else {
+                return fail(
+                    StatusCode::FORBIDDEN,
+                    "administrator role required to log out another user",
+                );
+            }
+        }
+        (None, _) => return fail(StatusCode::UNAUTHORIZED, "authentication required"),
+    };
+
+    if let Some(_sess) = caller_session_id {
+        let now_ts = Timestamp::now_utc();
+        let synthetic = vaelx_auth_core::Session {
+            id: Id::nil(),
+            user_id: subject_id,
+            tenant_id,
+            token_digest: Vec::new(),
+            expires_at: now_ts,
+        };
+        let _ = scoped_auth
+            .engine()
+            .call()
+            .revoke_all_sessions(&synthetic, now_ts)
+            .await;
+    }
+
+    let Some(pool_ref) = pool.as_deref() else {
+        return ok_json(json!({
+            "logged_out_sub": subject_id.to_string(),
+            "dispatched": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "results": [],
+        }));
+    };
+
+    dispatch_backchannel_logout_targets(&state, pool_ref, tenant_id, subject_id, &body).await
+}
+
+async fn dispatch_backchannel_logout_targets(
+    state: &VaelspireState,
+    pool: &dyn Pool,
+    tenant_id: Id,
+    subject_id: Id,
+    body: &BackchannelLogoutBody,
+) -> Response {
+    let targets = load_backchannel_logout_uris(pool, tenant_id).await;
+    let issuer = agent_oauth::effective_oidc_issuer(&state.config);
+    let iat = Timestamp::now_utc().unix_timestamp();
+    let sid_claim = body.sid.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let filter_cid = body
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut dispatched = 0_usize;
+    let mut succeeded = 0_usize;
+    let mut failed = 0_usize;
+    let mut results = Vec::new();
+
+    for (cid, uri) in targets {
+        if filter_cid.is_some_and(|fc| fc != cid) {
+            continue;
+        }
+        dispatched += 1;
+        let (ok, entry) = send_backchannel_logout_notification(
+            state, &issuer, subject_id, iat, sid_claim, &cid, &uri,
+        )
+        .await;
+        if ok {
+            succeeded += 1;
+        } else {
+            failed += 1;
+        }
+        results.push(entry);
+    }
+
+    ok_json(json!({
+        "logged_out_sub": subject_id.to_string(),
+        "dispatched": dispatched,
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
+    }))
+}
+
+async fn send_backchannel_logout_notification(
+    state: &VaelspireState,
+    issuer: &str,
+    subject_id: Id,
+    iat: i64,
+    sid_claim: Option<&str>,
+    cid: &str,
+    uri: &str,
+) -> (bool, serde_json::Value) {
+    let jti = Id::now_v7().to_string();
+    let mut claims = serde_json::Map::new();
+    claims.insert("iss".to_owned(), json!(issuer));
+    claims.insert("sub".to_owned(), json!(subject_id.to_string()));
+    claims.insert("aud".to_owned(), json!(cid));
+    claims.insert("iat".to_owned(), json!(iat));
+    claims.insert("jti".to_owned(), json!(jti));
+    if let Some(sid) = sid_claim {
+        claims.insert("sid".to_owned(), json!(sid));
+    }
+    // OIDC Back-Channel Logout 1.0 §2.4: `nonce` MUST NOT be present; `events` contains logout event.
+    claims.insert(
+        "events".to_owned(),
+        json!({ "http://schemas.openid.net/event/backchannel-logout": {} }),
+    );
+    let Ok(logout_token) = state
+        .agent_signing_key
+        .sign_typed_claims("logout+jwt", &serde_json::Value::Object(claims))
+    else {
+        return (
+            false,
+            json!({ "client_id": cid, "ok": false, "error": "signing failed" }),
+        );
+    };
+
+    let validated_url =
+        match validate_outbound_url(uri, &state.config, state.config.allow_insecure_upstream).await
+        {
+            Ok(u) => u,
+            Err(msg) => {
+                return (
+                    false,
+                    json!({ "client_id": cid, "ok": false, "error": msg }),
+                );
+            }
+        };
+    let Ok(req) = state
+        .http_client
+        .inner()
+        .post(validated_url.as_str())
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .form(&[("logout_token", logout_token.as_str())])
+        .build()
+    else {
+        return (
+            false,
+            json!({ "client_id": cid, "ok": false, "error": "request build failed" }),
+        );
+    };
+    match state.http_client.send(req).await {
+        Ok(resp) if resp.status().is_success() => (
+            true,
+            json!({ "client_id": cid, "ok": true, "status": resp.status().as_u16() }),
+        ),
+        Ok(resp) => (
+            false,
+            json!({ "client_id": cid, "ok": false, "status": resp.status().as_u16() }),
+        ),
+        Err(_) => (
+            false,
+            json!({ "client_id": cid, "ok": false, "error": "outbound dispatch failed" }),
+        ),
     }
 }
 
@@ -1412,17 +2059,56 @@ pub(crate) async fn oidc_revoke(
     }
 }
 
-pub(crate) async fn saml_metadata(state: Inject<VaelspireState>) -> Response {
-    let sso_url = format!(
-        "{}{}",
-        state.config.issuer_url.trim_end_matches('/'),
-        join_route_path(&state.config.routes.api_prefix, "/saml/sso")
-    );
-    let xml = crate::saml::render_saml_metadata_for_key(
-        &state.config.issuer_url,
-        &sso_url,
-        &state.saml_signing_key,
-    );
+pub(crate) async fn saml_metadata(
+    state: Inject<VaelspireState>,
+    auth: Inject<VaelAuth>,
+    dbapi: Inject<DbapiManager>,
+    request: Request,
+) -> Response {
+    let pool = dbapi.default_pool().ok();
+    let qp = query_params(&request);
+    let tenant_id = if let Some(raw) = qp.get("tenant").map(|s| s.trim()).filter(|s| !s.is_empty())
+    {
+        let Some(p) = pool.as_deref() else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "database unavailable");
+        };
+        if let Ok(parsed) = Id::parse_str(raw)
+            && let Ok(idp) = id_param(parsed)
+        {
+            let Ok(rows) =
+                fetch_all(p, "SELECT id FROM auth_tenant WHERE id = ? LIMIT 1", &[idp]).await
+            else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant lookup failed");
+            };
+            if rows.is_empty() {
+                return fail(StatusCode::NOT_FOUND, "tenant not found");
+            }
+            parsed
+        } else {
+            let Ok(np) = text_param(&raw.to_ascii_lowercase()) else {
+                return fail(StatusCode::BAD_REQUEST, "invalid tenant parameter");
+            };
+            let Ok(rows) = fetch_all(
+                p,
+                "SELECT id FROM auth_tenant WHERE LOWER(name) = ? LIMIT 1",
+                &[np],
+            )
+            .await
+            else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "tenant lookup failed");
+            };
+            let Some(id) = rows.first().and_then(|r| decode_id_cell(r, "id").ok()) else {
+                return fail(StatusCode::NOT_FOUND, "tenant not found");
+            };
+            id
+        }
+    } else {
+        match resolve_headers_auth(&auth, request.headers()).await {
+            Ok(a) => a.tenant_id(),
+            Err(resp) => return resp,
+        }
+    };
+    let xml = crate::saml::render_tenant_saml_metadata(&state, pool.as_deref(), tenant_id).await;
     Response::from_http(
         (
             StatusCode::OK,
@@ -1447,16 +2133,30 @@ pub(crate) async fn admin_list_oidc_clients(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let qp = query_params(&request);
+    let query = ListQuery::from_params(&qp, "name");
     let metas = if let Some(p) = pool.as_deref() {
         load_client_meta_for_tenant(p, auth.tenant_id()).await
     } else {
         std::collections::BTreeMap::new()
     };
+    let logout_uris = if let Some(p) = pool.as_deref() {
+        load_backchannel_logout_uris(p, auth.tenant_id()).await
+    } else {
+        BTreeMap::new()
+    };
     match state.oidc.list_clients() {
         Ok(clients) => {
-            let summaries: Vec<serde_json::Value> = clients
+            let mut summaries: Vec<serde_json::Value> = clients
                 .into_iter()
                 .filter(|c| c.tenant_id == auth.tenant_id())
+                .filter(|c| {
+                    if query.search.is_empty() {
+                        return true;
+                    }
+                    c.name.to_ascii_lowercase().contains(&query.search)
+                        || c.client_id.to_ascii_lowercase().contains(&query.search)
+                })
                 .map(|c| {
                     let meta = metas
                         .get(&c.client_id)
@@ -1480,11 +2180,47 @@ pub(crate) async fn admin_list_oidc_clients(
                         "max_session_grant_secs": meta.max_session_grant_secs,
                         "dcr_registered": meta.dcr_registered,
                         "dcr_expires_at": meta.dcr_expires_at,
+                        "backchannel_logout_uri": logout_uris.get(&c.client_id).cloned().unwrap_or_default(),
                         "has_jwks": !meta.jwks_json.trim().is_empty() || !meta.jwks_uri.trim().is_empty(),
                     })
                 })
                 .collect();
-            ok_json(json!({ "clients": summaries }))
+            let field = match query.sort.as_str() {
+                "client_id" => "client_id",
+                "client_kind" => "client_kind",
+                _ => "name",
+            };
+            summaries.sort_by(|a, b| {
+                let ka = a
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let kb = b
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if query.order_desc {
+                    kb.cmp(&ka)
+                } else {
+                    ka.cmp(&kb)
+                }
+            });
+            let total = summaries.len() as u64;
+            let start = usize::try_from(query.offset).unwrap_or(usize::MAX);
+            let len = usize::try_from(query.limit).unwrap_or(25);
+            let page: Vec<serde_json::Value> = if start >= summaries.len() {
+                Vec::new()
+            } else {
+                summaries.into_iter().skip(start).take(len).collect()
+            };
+            ok_json(json!({
+                "clients": page,
+                "total": total,
+                "limit": query.limit,
+                "offset": query.offset,
+            }))
         }
         Err(err) => oidc_error_response(&state, err),
     }
@@ -1520,6 +2256,8 @@ struct CreateOidcClientBody {
     jwks: Option<serde_json::Value>,
     #[serde(default)]
     jwks_uri: Option<String>,
+    #[serde(default)]
+    backchannel_logout_uri: Option<String>,
 }
 
 fn default_client_kind() -> String {
@@ -1640,6 +2378,24 @@ pub(crate) async fn admin_create_oidc_client(
         Ok(v) => v,
         Err(msg) => return fail(StatusCode::BAD_REQUEST, msg),
     };
+    let backchannel_logout_uri = if let Some(raw_uri) = body
+        .backchannel_logout_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match validate_resource_uri(raw_uri, &[], state.config.allow_insecure_upstream) {
+            Ok(u) => u,
+            Err(_) => {
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    "invalid backchannel_logout_uri (HTTPS required)",
+                );
+            }
+        }
+    } else {
+        String::new()
+    };
 
     let input = RegisterClientInput {
         client_id: body.client_id,
@@ -1677,7 +2433,16 @@ pub(crate) async fn admin_create_oidc_client(
 
             if let Some(p) = pool.as_deref()
                 && (persist_oidc_client(p, &reg.client).await.is_err()
-                    || save_client_meta(p, &meta).await.is_err())
+                    || save_client_meta(p, &meta).await.is_err()
+                    || (!backchannel_logout_uri.is_empty()
+                        && save_client_backchannel_logout_uri(
+                            p,
+                            auth.tenant_id(),
+                            &reg.client.client_id,
+                            &backchannel_logout_uri,
+                        )
+                        .await
+                        .is_err()))
             {
                 let _ = state.oidc.delete_client(&reg.client.client_id);
                 return fail(
@@ -1700,6 +2465,7 @@ pub(crate) async fn admin_create_oidc_client(
                 "allow_token_exchange": meta.allow_token_exchange,
                 "allow_device_flow": meta.allow_device_flow,
                 "max_session_grant_secs": meta.max_session_grant_secs,
+                "backchannel_logout_uri": backchannel_logout_uri,
                 "has_jwks": !meta.jwks_json.is_empty() || !meta.jwks_uri.is_empty(),
             }))
         }

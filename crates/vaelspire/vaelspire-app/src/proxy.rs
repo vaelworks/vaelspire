@@ -38,6 +38,7 @@ use crate::http_util::{
     parse_json_body, query_params, require_admin, resolve_headers_auth, resolve_user_email,
 };
 use crate::metrics::ForwardAuthMethod;
+use crate::portal::ListQuery;
 use crate::rbac::{EffectiveAccess, resolve_effective_access};
 use crate::security::{IpCidr, extract_client_ip, validate_return_url};
 use crate::state::VaelspireState;
@@ -1601,10 +1602,52 @@ pub(crate) async fn list_proxy_apps(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let apps = list_proxy_apps_for_tenant(&*pool, auth.tenant_id())
+    let qp = query_params(&request);
+    let query = ListQuery::from_params(&qp, "name");
+    let mut apps = list_proxy_apps_for_tenant(&*pool, auth.tenant_id())
         .await
         .unwrap_or_default();
-    ok_json(json!({ "apps": apps }))
+    if !query.search.is_empty() {
+        apps.retain(|a| {
+            a.name.to_ascii_lowercase().contains(&query.search)
+                || a.slug.to_ascii_lowercase().contains(&query.search)
+                || a.external_host.to_ascii_lowercase().contains(&query.search)
+                || a.app_id
+                    .as_deref()
+                    .is_some_and(|id| id.to_ascii_lowercase().contains(&query.search))
+        });
+    }
+    apps.sort_by(|a, b| {
+        let ord = match query.sort.as_str() {
+            "slug" => a
+                .slug
+                .to_ascii_lowercase()
+                .cmp(&b.slug.to_ascii_lowercase()),
+            "external_host" => a
+                .external_host
+                .to_ascii_lowercase()
+                .cmp(&b.external_host.to_ascii_lowercase()),
+            _ => a
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase()),
+        };
+        if query.order_desc { ord.reverse() } else { ord }
+    });
+    let total = apps.len() as u64;
+    let start = usize::try_from(query.offset).unwrap_or(usize::MAX);
+    let len = usize::try_from(query.limit).unwrap_or(25);
+    let page: Vec<ProxyApp> = if start >= apps.len() {
+        Vec::new()
+    } else {
+        apps.into_iter().skip(start).take(len).collect()
+    };
+    ok_json(json!({
+        "apps": page,
+        "total": total,
+        "limit": query.limit,
+        "offset": query.offset,
+    }))
 }
 
 pub(crate) async fn create_proxy_app(

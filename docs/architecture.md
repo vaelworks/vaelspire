@@ -52,8 +52,8 @@ flowchart TD
 | *(extracted)* | `vaelx-laravel-resilience` | `neotales/rs-vaelx-laravel-resilience` |
 | *(extracted)* | `vaelx-laravel-dbapi` | `neotales/rs-vaelx-laravel-dbapi` |
 | *(extracted)* | `vaelx-laravel-auth` | `neotales/rs-vaelx-auth` (`laravel-auth/`) |
-| `crates/vaelspire/vaelspire-app` | `vaelspire-app` | `neotales/vaelspire` (`dev`) |
-| `crates/vaelspire/vaelspire-cli` | `vaelspire-cli` | `neotales/vaelspire` (`dev`) |
+| `crates/vaelspire/vaelspire-app` | `vaelspire-app` | `vaelworks/vaelspire` (`dev`) |
+| `crates/vaelspire/vaelspire-cli` | `vaelspire-cli` | `vaelworks/vaelspire` (`dev`) |
 
 ## 3. Conditional Migrations & Relocatable Routing
 

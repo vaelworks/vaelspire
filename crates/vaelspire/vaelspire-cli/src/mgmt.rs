@@ -410,7 +410,7 @@ pub async fn bootstrap_admin_user(
 ) -> Result<(Id, bool), String> {
     let now = Timestamp::now_utc();
     if let Ok(existing) = auth.store().find_user(auth.tenant_id(), email).await {
-        let _ = vaelspire_app::rbac::grant_admin_role_by_email(auth, email).await;
+        let _ = vaelspire_app::rbac::grant_super_admin_role_by_email(auth, email).await;
         return Ok((existing.id, false));
     }
     let hash = auth
@@ -423,7 +423,7 @@ pub async fn bootstrap_admin_user(
         .sign_up(auth.tenant_id(), email, &hash, now)
         .await
         .map_err(|e| format!("failed to create admin user: {e:?}"))?;
-    let _ = vaelspire_app::rbac::grant_admin_role_by_email(auth, email).await;
+    let _ = vaelspire_app::rbac::grant_super_admin_role_by_email(auth, email).await;
     Ok((user.id, true))
 }
 

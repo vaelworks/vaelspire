@@ -200,7 +200,7 @@ jobs:
         with:
           images: |
             ghcr.io/${{ github.repository }}
-            # docker.io/neotales/vaelspire
+            # docker.io/vaelworks/vaelspire
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
