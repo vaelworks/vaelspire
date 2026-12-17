@@ -41,6 +41,17 @@ pub async fn erase_user_gdpr(
     }
 
     let now = Timestamp::now_utc();
+    let _ = crate::profiles::record_forensic_hashes_for_user(
+        pool,
+        tenant_id,
+        user_id,
+        "hard",
+        "gdpr_erasure",
+        now,
+    )
+    .await;
+    crate::profiles::scrub_user_pii_on_hard_delete(pool, tenant_id, user_id, "gdpr_erasure", now)
+        .await?;
     let anonymized_email = erased_email_for_user(user_id);
     if let Err(err) = auth
         .store()
@@ -49,6 +60,15 @@ pub async fn erase_user_gdpr(
     {
         return Err(format!("failed to anonymize user email: {err:?}"));
     }
+    let session_ref = vaelx_auth_core::Session {
+        id: Id::now_v7(),
+        user_id,
+        tenant_id,
+        token_digest: Vec::new(),
+        expires_at: now,
+    };
+    let _ = auth.engine().revoke_all_sessions(&session_ref, now).await;
+
     let audit = AuditEvent {
         id: Id::now_v7(),
         tenant_id: Some(tenant_id),
@@ -165,6 +185,12 @@ pub async fn build_user_export_paged(
     let access = resolve_effective_access(pool, tenant_id, user_id, None)
         .await
         .unwrap_or_default();
+    let profile_row = crate::profiles::load_user_profile_row(pool, user_id)
+        .await
+        .unwrap_or_default();
+    let emails = crate::profiles::load_user_emails(pool, tenant_id, user_id).await;
+    let phones = crate::profiles::load_user_phones(pool, tenant_id, user_id).await;
+    let addresses = crate::profiles::load_user_addresses(pool, tenant_id, user_id).await;
 
     Ok(Some(json!({
         "gdpr_article": "Article 20 - Right to Data Portability",
@@ -173,9 +199,28 @@ pub async fn build_user_export_paged(
             "id": user.id.to_string(),
             "tenant_id": user.tenant_id.to_string(),
             "email": user.email,
+            "username": user.username,
+            "display_name": user.display_name,
             "status": user.status,
             "created_at": user.created_at,
         },
+        "profile": {
+            "first_name": profile_row.first_name,
+            "middle_name": profile_row.middle_name,
+            "last_name": profile_row.last_name,
+            "pseudonym": profile_row.pseudonym,
+            "date_of_birth": profile_row.date_of_birth,
+            "country": profile_row.country,
+            "avatar_mode": profile_row.avatar_mode,
+            "avatar_sha256": profile_row.avatar_sha256,
+            "social_links": profile_row.social_links,
+            "lifecycle_status": profile_row.lifecycle_status,
+            "status_reason": profile_row.status_reason,
+            "last_activity_at": profile_row.last_activity_at,
+        },
+        "emails": emails,
+        "phones": phones,
+        "addresses": addresses,
         "rbac": access,
         "sessions": sessions,
         "api_keys": api_keys,

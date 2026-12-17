@@ -63,6 +63,7 @@ export interface OidcClientSummary {
 	allow_token_exchange?: boolean;
 	allow_device_flow?: boolean;
 	max_session_grant_secs?: number;
+	icon_url?: string | null;
 }
 
 export interface ScimUser {
@@ -1035,6 +1036,7 @@ export interface ProxyApp {
 	upstream_url: string;
 	enabled: boolean;
 	allow_bots: boolean;
+	icon_url?: string | null;
 }
 
 export async function createProxyApp(payload: {
@@ -1261,7 +1263,14 @@ export interface PagedResponse<T> {
 }
 
 export interface PortalMe {
-	user: { id: string; email: string };
+	user: {
+		id: string;
+		email: string;
+		pseudonym?: string | null;
+		first_name?: string | null;
+		last_name?: string | null;
+		avatar_url?: string | null;
+	};
 	tier: 'super_admin' | 'tenant_admin' | 'user';
 	is_super_admin: boolean;
 	is_admin: boolean;
@@ -1280,6 +1289,7 @@ export interface PortalApp {
 	app_id?: string | null;
 	slug?: string | null;
 	managed_rbac: boolean;
+	icon_url?: string | null;
 }
 
 export interface DashboardSummary {
@@ -1304,6 +1314,17 @@ export interface AdminUserRow {
 	username?: string | null;
 	display_name?: string | null;
 	status: string;
+	lifecycle_status?:
+		'active' | 'locked' | 'banned' | 'disabled' | 'soft_deleted' | 'forgotten' | string;
+	status_reason?: string;
+	locked_until?: string | null;
+	deleted_at?: string | null;
+	deletion_mode?: string | null;
+	last_activity_at?: string | null;
+	pseudonym?: string | null;
+	first_name?: string;
+	last_name?: string;
+	avatar_url?: string | null;
 	account_kind: 'human' | 'bot' | 'service_account';
 	email_verified_at?: string | null;
 	last_login_at?: string | null;
@@ -1311,6 +1332,13 @@ export interface AdminUserRow {
 }
 
 export interface AdminUserDetail extends AdminUserRow {
+	middle_name?: string;
+	date_of_birth?: string | null;
+	country?: string | null;
+	social_links?: SocialLink[];
+	emails?: UserEmailEntry[];
+	phones?: UserPhoneEntry[];
+	addresses?: UserAddressEntry[];
 	roles: string[];
 	permissions: string[];
 	groups: string[];
@@ -1396,13 +1424,19 @@ export async function getAdminUserDetail(userId: string): Promise<AdminUserDetai
 
 export async function updateAdminUserStatus(
 	userId: string,
-	status: 'active' | 'disabled'
-): Promise<{ id: string; status: string }> {
+	status: 'active' | 'locked' | 'banned' | 'disabled',
+	opts: { reason?: string; locked_until?: string; lock_minutes?: number } = {}
+): Promise<{
+	id: string;
+	status: string;
+	lifecycle_status?: string;
+	locked_until?: string | null;
+}> {
 	return requestJson(
 		() => apiUrl(`/admin/users/${encodeURIComponent(userId)}`),
 		{
 			method: 'PATCH',
-			body: JSON.stringify({ status })
+			body: JSON.stringify({ status, ...opts })
 		},
 		true
 	);
@@ -1862,6 +1896,443 @@ export async function testMailProvider(
 		{
 			method: 'POST',
 			body: JSON.stringify({ to, subject })
+		},
+		true
+	);
+}
+
+// --- Rich Profiles, 256×256 Icons & Avatars, Account Lifecycle & Forensics ---
+
+export interface TenantProfilePolicy {
+	require_name: boolean;
+	require_dob: boolean;
+	require_phone: boolean;
+	require_address: boolean;
+	require_country: boolean;
+	require_pseudonym: boolean;
+	allow_pseudonym_login: boolean;
+	allow_gravatar: boolean;
+	inactivity_disable_days: number;
+	default_delete_mode: 'soft' | 'hard' | string;
+	updated_at?: string;
+}
+
+export interface SocialLink {
+	platform: string;
+	value: string;
+}
+
+export type AvatarMode = 'none' | 'uploaded' | 'gravatar';
+
+export interface UserProfileView {
+	user_id: string;
+	tenant_id: string;
+	first_name: string;
+	middle_name: string;
+	last_name: string;
+	display_name: string;
+	pseudonym?: string | null;
+	date_of_birth?: string | null;
+	country?: string | null;
+	avatar_mode: AvatarMode | string;
+	avatar_url?: string | null;
+	gravatar_url?: string | null;
+	has_uploaded_avatar: boolean;
+	social_links: SocialLink[];
+	lifecycle_status: string;
+	status_reason: string;
+	locked_until?: string | null;
+	deleted_at?: string | null;
+	deletion_mode?: string | null;
+	last_activity_at?: string | null;
+	updated_at: string;
+}
+
+export interface UserEmailEntry {
+	id: string;
+	email: string;
+	is_primary: boolean;
+	verified_at?: string | null;
+	created_at: string;
+}
+
+export interface UserPhoneEntry {
+	id: string;
+	phone_e164: string;
+	label: string;
+	is_primary: boolean;
+	verified_at?: string | null;
+	created_at: string;
+}
+
+export interface UserAddressEntry {
+	id: string;
+	label: string;
+	tags: string[];
+	recipient_name: string;
+	line1: string;
+	line2: string;
+	city: string;
+	region: string;
+	postal_code: string;
+	country: string;
+	is_default: boolean;
+	created_at: string;
+}
+
+export interface AccountProfileBundle {
+	policy: TenantProfilePolicy;
+	profile: UserProfileView;
+	primary_email: string;
+	emails: UserEmailEntry[];
+	phones: UserPhoneEntry[];
+	addresses: UserAddressEntry[];
+}
+
+export interface ForensicMatch {
+	id: string;
+	tenant_id: string;
+	user_id: string;
+	identity_kind: 'email' | 'phone' | 'pseudonym' | string;
+	identity_hash: string;
+	deletion_mode: string;
+	reason: string;
+	recorded_at: string;
+}
+
+export async function getAccountProfile(): Promise<AccountProfileBundle> {
+	return requestJson(() => apiUrl('/account/profile'));
+}
+
+export async function updateAccountProfile(payload: {
+	first_name?: string;
+	middle_name?: string;
+	last_name?: string;
+	pseudonym?: string | null;
+	date_of_birth?: string | null;
+	country?: string | null;
+	avatar_mode?: AvatarMode;
+	social_links?: SocialLink[];
+}): Promise<AccountProfileBundle> {
+	return requestJson(
+		() => apiUrl('/account/profile'),
+		{
+			method: 'PUT',
+			body: JSON.stringify(payload)
+		},
+		true
+	);
+}
+
+export async function uploadAccountAvatar(file: File): Promise<{
+	avatar_mode: string;
+	width: number;
+	height: number;
+	sha256: string;
+	avatar_url?: string | null;
+}> {
+	const buf = await file.arrayBuffer();
+	return requestJson(
+		() => apiUrl('/account/avatar'),
+		{
+			method: 'PUT',
+			headers: { 'content-type': file.type || 'image/png' },
+			body: buf
+		},
+		true
+	);
+}
+
+export async function deleteAccountAvatar(): Promise<void> {
+	await requestJson(
+		() => apiUrl('/account/avatar'),
+		{
+			method: 'DELETE'
+		},
+		true
+	);
+}
+
+export async function listAccountEmails(): Promise<UserEmailEntry[]> {
+	const res = await requestJson<{ emails: UserEmailEntry[] }>(() => apiUrl('/account/emails'));
+	return res.emails ?? [];
+}
+
+export async function addAccountEmail(email: string): Promise<UserEmailEntry> {
+	return requestJson(
+		() => apiUrl('/account/emails'),
+		{
+			method: 'POST',
+			body: JSON.stringify({ email })
+		},
+		true
+	);
+}
+
+export async function requestEmailAddressVerification(emailId: string): Promise<{
+	status: string;
+	email_id: string;
+	email: string;
+	delivered_via_mail_provider: boolean;
+	expires_at: string;
+	verification_token?: string;
+}> {
+	return requestJson(
+		() => apiUrl(`/account/emails/${encodeURIComponent(emailId)}/verify-request`),
+		{
+			method: 'POST',
+			body: JSON.stringify({})
+		},
+		true
+	);
+}
+
+export async function confirmEmailAddressVerification(
+	token: string
+): Promise<{ status: string; email_id: string; verified_at: string }> {
+	return requestJson(
+		() => apiUrl('/account/emails/verify'),
+		{
+			method: 'POST',
+			body: JSON.stringify({ token })
+		},
+		true
+	);
+}
+
+export async function setPrimaryAccountEmail(
+	emailId: string
+): Promise<{ status: string; primary_email: string }> {
+	return requestJson(
+		() => apiUrl(`/account/emails/${encodeURIComponent(emailId)}/primary`),
+		{
+			method: 'POST',
+			body: JSON.stringify({})
+		},
+		true
+	);
+}
+
+export async function deleteAccountEmail(emailId: string): Promise<void> {
+	await requestJson(
+		() => apiUrl(`/account/emails/${encodeURIComponent(emailId)}`),
+		{
+			method: 'DELETE'
+		},
+		true
+	);
+}
+
+export async function listAccountPhones(): Promise<UserPhoneEntry[]> {
+	const res = await requestJson<{ phones: UserPhoneEntry[] }>(() => apiUrl('/account/phones'));
+	return res.phones ?? [];
+}
+
+export async function addAccountPhone(payload: {
+	phone: string;
+	label?: string;
+	is_primary?: boolean;
+}): Promise<UserPhoneEntry> {
+	return requestJson(
+		() => apiUrl('/account/phones'),
+		{
+			method: 'POST',
+			body: JSON.stringify(payload)
+		},
+		true
+	);
+}
+
+export async function updateAccountPhone(
+	phoneId: string,
+	payload: { phone?: string; label?: string; is_primary?: boolean }
+): Promise<UserPhoneEntry> {
+	return requestJson(
+		() => apiUrl(`/account/phones/${encodeURIComponent(phoneId)}`),
+		{
+			method: 'PATCH',
+			body: JSON.stringify(payload)
+		},
+		true
+	);
+}
+
+export async function deleteAccountPhone(phoneId: string): Promise<void> {
+	await requestJson(
+		() => apiUrl(`/account/phones/${encodeURIComponent(phoneId)}`),
+		{
+			method: 'DELETE'
+		},
+		true
+	);
+}
+
+export async function listAccountAddresses(): Promise<UserAddressEntry[]> {
+	const res = await requestJson<{ addresses: UserAddressEntry[] }>(() =>
+		apiUrl('/account/addresses')
+	);
+	return res.addresses ?? [];
+}
+
+export async function addAccountAddress(payload: {
+	label?: string;
+	tags?: string[];
+	recipient_name?: string;
+	line1: string;
+	line2?: string;
+	city: string;
+	region?: string;
+	postal_code?: string;
+	country: string;
+	is_default?: boolean;
+}): Promise<UserAddressEntry> {
+	return requestJson(
+		() => apiUrl('/account/addresses'),
+		{
+			method: 'POST',
+			body: JSON.stringify(payload)
+		},
+		true
+	);
+}
+
+export async function updateAccountAddress(
+	addrId: string,
+	payload: {
+		label?: string;
+		tags?: string[];
+		recipient_name?: string;
+		line1?: string;
+		line2?: string;
+		city?: string;
+		region?: string;
+		postal_code?: string;
+		country?: string;
+		is_default?: boolean;
+	}
+): Promise<UserAddressEntry> {
+	return requestJson(
+		() => apiUrl(`/account/addresses/${encodeURIComponent(addrId)}`),
+		{
+			method: 'PATCH',
+			body: JSON.stringify(payload)
+		},
+		true
+	);
+}
+
+export async function deleteAccountAddress(addrId: string): Promise<void> {
+	await requestJson(
+		() => apiUrl(`/account/addresses/${encodeURIComponent(addrId)}`),
+		{
+			method: 'DELETE'
+		},
+		true
+	);
+}
+
+export async function uploadAdminAppIcon(
+	appId: string,
+	file: File
+): Promise<{ app_id: string; width: number; height: number; sha256: string; icon_url: string }> {
+	const buf = await file.arrayBuffer();
+	return requestJson(
+		() => apiUrl(`/admin/apps/${encodeURIComponent(appId)}/icon`),
+		{
+			method: 'PUT',
+			headers: { 'content-type': file.type || 'image/png' },
+			body: buf
+		},
+		true
+	);
+}
+
+export async function deleteAdminAppIcon(appId: string): Promise<void> {
+	await requestJson(
+		() => apiUrl(`/admin/apps/${encodeURIComponent(appId)}/icon`),
+		{
+			method: 'DELETE'
+		},
+		true
+	);
+}
+
+export async function getAdminProfilePolicy(): Promise<TenantProfilePolicy> {
+	return requestJson(() => apiUrl('/admin/profile-policy'));
+}
+
+export async function updateAdminProfilePolicy(
+	policy: Omit<TenantProfilePolicy, 'updated_at'>
+): Promise<TenantProfilePolicy> {
+	return requestJson(
+		() => apiUrl('/admin/profile-policy'),
+		{
+			method: 'PUT',
+			body: JSON.stringify(policy)
+		},
+		true
+	);
+}
+
+export async function deleteAdminUser(
+	userId: string,
+	mode: 'soft' | 'hard',
+	reason = ''
+): Promise<{
+	id: string;
+	deletion_mode: string;
+	status: string;
+}> {
+	const qs = buildQuery({ mode, reason });
+	return requestJson(
+		() => apiUrl(`/admin/users/${encodeURIComponent(userId)}${qs}`),
+		{
+			method: 'DELETE',
+			body: JSON.stringify({ mode, reason })
+		},
+		true
+	);
+}
+
+export async function restoreAdminUser(userId: string): Promise<{ id: string; status: string }> {
+	return requestJson(
+		() => apiUrl(`/admin/users/${encodeURIComponent(userId)}/restore`),
+		{
+			method: 'POST',
+			body: JSON.stringify({})
+		},
+		true
+	);
+}
+
+export async function runAdminInactivitySweep(): Promise<{
+	disabled_count: number;
+	disabled_user_ids: string[];
+}> {
+	return requestJson(
+		() => apiUrl('/admin/users/inactivity-sweep'),
+		{
+			method: 'POST',
+			body: JSON.stringify({})
+		},
+		true
+	);
+}
+
+export async function adminForensicLookup(payload: {
+	kind: 'email' | 'phone' | 'pseudonym';
+	value?: string;
+	hash?: string;
+}): Promise<{
+	kind: string;
+	query_hash: string;
+	matches: ForensicMatch[];
+}> {
+	return requestJson(
+		() => apiUrl('/admin/forensics/lookup'),
+		{
+			method: 'POST',
+			body: JSON.stringify(payload)
 		},
 		true
 	);

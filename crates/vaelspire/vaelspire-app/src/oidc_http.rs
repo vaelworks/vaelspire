@@ -2122,6 +2122,7 @@ pub(crate) async fn saml_metadata(
     )
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn admin_list_oidc_clients(
     state: Inject<VaelspireState>,
     auth: Inject<VaelAuth>,
@@ -2142,6 +2143,11 @@ pub(crate) async fn admin_list_oidc_clients(
     };
     let logout_uris = if let Some(p) = pool.as_deref() {
         load_backchannel_logout_uris(p, auth.tenant_id()).await
+    } else {
+        BTreeMap::new()
+    };
+    let icon_hashes = if let Some(p) = pool.as_deref() {
+        crate::profiles::list_app_icon_hashes(p, auth.tenant_id()).await
     } else {
         BTreeMap::new()
     };
@@ -2182,6 +2188,13 @@ pub(crate) async fn admin_list_oidc_clients(
                         "dcr_expires_at": meta.dcr_expires_at,
                         "backchannel_logout_uri": logout_uris.get(&c.client_id).cloned().unwrap_or_default(),
                         "has_jwks": !meta.jwks_json.trim().is_empty() || !meta.jwks_uri.trim().is_empty(),
+                        "icon_url": icon_hashes.get(&c.client_id).map(|sha| {
+                            crate::profiles::build_app_icon_url(
+                                &state.config.routes.api_prefix,
+                                &c.client_id,
+                                sha,
+                            )
+                        }),
                     })
                 })
                 .collect();

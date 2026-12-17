@@ -1590,7 +1590,7 @@ const fn default_true() -> bool {
 }
 
 pub(crate) async fn list_proxy_apps(
-    _state: Inject<VaelspireState>,
+    state: Inject<VaelspireState>,
     auth: Inject<VaelAuth>,
     dbapi: Inject<DbapiManager>,
     request: Request,
@@ -1642,8 +1642,30 @@ pub(crate) async fn list_proxy_apps(
     } else {
         apps.into_iter().skip(start).take(len).collect()
     };
+    let icon_hashes = crate::profiles::list_app_icon_hashes(&*pool, auth.tenant_id()).await;
+    let app_rows: Vec<serde_json::Value> = page
+        .into_iter()
+        .map(|app| {
+            let icon_key = app.app_id.as_deref().unwrap_or(&app.slug);
+            let icon_url = icon_hashes
+                .get(icon_key)
+                .or_else(|| icon_hashes.get(&app.slug))
+                .map(|sha| {
+                    crate::profiles::build_app_icon_url(
+                        &state.config.routes.api_prefix,
+                        icon_key,
+                        sha,
+                    )
+                });
+            let mut val = serde_json::to_value(&app).unwrap_or_else(|_| json!({}));
+            if let serde_json::Value::Object(ref mut obj) = val {
+                obj.insert("icon_url".to_owned(), json!(icon_url));
+            }
+            val
+        })
+        .collect();
     ok_json(json!({
-        "apps": page,
+        "apps": app_rows,
         "total": total,
         "limit": query.limit,
         "offset": query.offset,

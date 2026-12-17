@@ -598,15 +598,15 @@
 				{#if showPasswordForm}
 					<form onsubmit={handlePasswordSignIn} class="space-y-4">
 						<div class="space-y-1.5">
-							<Label for="email">Email</Label>
+							<Label for="email">Email or Pseudonym</Label>
 							<Input
 								id="email"
-								type="email"
+								type="text"
 								required
 								autocomplete="username"
 								bind:value={email}
 								onblur={runHomeRealmCheck}
-								placeholder="you@example.com"
+								placeholder="you@example.com or handle"
 							/>
 							{#if hrdBusy}
 								<p class="text-xs text-muted-foreground">Checking organization SSO policy...</p>

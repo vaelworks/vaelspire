@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { Copy, Lock, Plus, RefreshCw } from '@lucide/svelte';
+	import { Copy, ImageIcon, Lock, Plus, RefreshCw, Upload } from '@lucide/svelte';
 	import DataTableControls from '$lib/components/DataTableControls.svelte';
 	import SlideDrawer from '$lib/components/SlideDrawer.svelte';
 	import {
 		createOidcClient,
 		createProxyApp,
+		deleteAdminAppIcon,
 		deleteOidcClient,
 		deleteProxyApp,
 		listAppRegistryPaged,
@@ -13,6 +14,7 @@
 		listProxyAppsPaged,
 		syncAppRbac,
 		updateOidcClientLifecycle,
+		uploadAdminAppIcon,
 		type AppRegistryEntry,
 		type OidcClientSummary,
 		type ProxyApp
@@ -84,6 +86,56 @@
 	let syncPermsText = $state('');
 	let syncRolesText = $state('');
 
+	let iconDrawerOpen = $state(false);
+	let iconAppId = $state('');
+	let iconAppName = $state('');
+	let iconCurrentUrl = $state<string | null>(null);
+
+	function openIconDrawer(id: string, name: string, currentUrl?: string | null) {
+		drawerError = null;
+		iconAppId = id;
+		iconAppName = name || id;
+		iconCurrentUrl = currentUrl ?? null;
+		iconDrawerOpen = true;
+	}
+
+	async function handleUploadAppIcon(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		if (!file || !iconAppId) return;
+		busy = true;
+		drawerError = null;
+		notice = null;
+		try {
+			const res = await uploadAdminAppIcon(iconAppId, file);
+			iconCurrentUrl = res.icon_url;
+			notice = `Updated 256×256 PNG icon for '${iconAppId}'.`;
+			await loadData();
+		} catch (e) {
+			drawerError = e instanceof Error ? e.message : 'Failed to upload app icon';
+		} finally {
+			input.value = '';
+			busy = false;
+		}
+	}
+
+	async function handleRemoveAppIcon() {
+		if (!iconAppId) return;
+		busy = true;
+		drawerError = null;
+		notice = null;
+		try {
+			await deleteAdminAppIcon(iconAppId);
+			iconCurrentUrl = null;
+			notice = `Removed custom icon for '${iconAppId}'.`;
+			await loadData();
+		} catch (e) {
+			drawerError = e instanceof Error ? e.message : 'Failed to remove app icon';
+		} finally {
+			busy = false;
+		}
+	}
+
 	async function loadData() {
 		loading = true;
 		error = null;
@@ -114,6 +166,7 @@
 		oidcDrawerOpen = false;
 		proxyDrawerOpen = false;
 		syncDrawerOpen = false;
+		iconDrawerOpen = false;
 		loadData();
 	}
 
@@ -476,8 +529,19 @@
 								{#each clients as c (c.client_id)}
 									<TableRow>
 										<TableCell>
-											<div class="font-medium text-foreground">{c.name}</div>
-											<div class="font-mono text-xs text-muted-foreground">{c.client_id}</div>
+											<div class="flex items-center gap-2.5">
+												{#if c.icon_url}
+													<img
+														src={c.icon_url}
+														alt=""
+														class="h-8 w-8 shrink-0 rounded-md border border-border object-cover"
+													/>
+												{/if}
+												<div class="min-w-0">
+													<div class="font-medium text-foreground">{c.name}</div>
+													<div class="font-mono text-xs text-muted-foreground">{c.client_id}</div>
+												</div>
+											</div>
 										</TableCell>
 										<TableCell>
 											<div class="flex flex-wrap items-center gap-1.5">
@@ -496,6 +560,14 @@
 											{c.redirect_uris.join(', ') || 'None'}
 										</TableCell>
 										<TableCell class="space-x-2 text-right">
+											<Button
+												variant="outline"
+												size="sm"
+												disabled={busy}
+												onclick={() => openIconDrawer(c.client_id, c.name, c.icon_url)}
+											>
+												Icon
+											</Button>
 											<Button
 												variant="outline"
 												size="sm"
@@ -522,10 +594,19 @@
 					<div class="divide-y divide-border md:hidden">
 						{#each clients as c (c.client_id)}
 							<div class="space-y-2 py-3.5">
-								<div class="min-w-0">
-									<div class="font-medium break-all text-foreground">{c.name}</div>
-									<div class="font-mono text-xs break-all text-muted-foreground">
-										{c.client_id}
+								<div class="flex min-w-0 items-center gap-2.5">
+									{#if c.icon_url}
+										<img
+											src={c.icon_url}
+											alt=""
+											class="h-8 w-8 shrink-0 rounded-md border border-border object-cover"
+										/>
+									{/if}
+									<div class="min-w-0">
+										<div class="font-medium break-all text-foreground">{c.name}</div>
+										<div class="font-mono text-xs break-all text-muted-foreground">
+											{c.client_id}
+										</div>
 									</div>
 								</div>
 								<div class="text-xs text-muted-foreground">
@@ -534,6 +615,14 @@
 										: 'Active'}
 								</div>
 								<div class="flex flex-wrap gap-2">
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={busy}
+										onclick={() => openIconDrawer(c.client_id, c.name, c.icon_url)}
+									>
+										Icon
+									</Button>
 									<Button
 										variant="outline"
 										size="sm"
@@ -573,10 +662,24 @@
 							</TableHeader>
 							<TableBody>
 								{#each proxyApps as app (app.id)}
+									{@const iconKey = app.app_id || app.slug}
 									<TableRow>
 										<TableCell>
-											<div class="font-medium text-foreground">{app.name}</div>
-											<div class="font-mono text-xs text-muted-foreground">/outpost/{app.slug}</div>
+											<div class="flex items-center gap-2.5">
+												{#if app.icon_url}
+													<img
+														src={app.icon_url}
+														alt=""
+														class="h-8 w-8 shrink-0 rounded-md border border-border object-cover"
+													/>
+												{/if}
+												<div class="min-w-0">
+													<div class="font-medium text-foreground">{app.name}</div>
+													<div class="font-mono text-xs text-muted-foreground">
+														/outpost/{app.slug}
+													</div>
+												</div>
+											</div>
 										</TableCell>
 										<TableCell class="text-xs text-muted-foreground">
 											{app.external_host || 'Path only'}{app.path_prefix}
@@ -585,7 +688,15 @@
 											{[...app.required_roles, ...app.required_groups].join(', ') ||
 												'Any signed-in user'}
 										</TableCell>
-										<TableCell class="text-right">
+										<TableCell class="space-x-2 text-right">
+											<Button
+												variant="outline"
+												size="sm"
+												disabled={busy}
+												onclick={() => openIconDrawer(iconKey, app.name, app.icon_url)}
+											>
+												Icon
+											</Button>
 											<Button
 												variant="destructive"
 												size="sm"
@@ -603,19 +714,39 @@
 
 					<div class="divide-y divide-border md:hidden">
 						{#each proxyApps as app (app.id)}
+							{@const iconKey = app.app_id || app.slug}
 							<div class="space-y-2 py-3.5">
-								<div class="font-medium break-all text-foreground">{app.name}</div>
+								<div class="flex items-center gap-2.5">
+									{#if app.icon_url}
+										<img
+											src={app.icon_url}
+											alt=""
+											class="h-8 w-8 shrink-0 rounded-md border border-border object-cover"
+										/>
+									{/if}
+									<div class="font-medium break-all text-foreground">{app.name}</div>
+								</div>
 								<div class="text-xs break-all text-muted-foreground">
 									{app.external_host || 'Path only'}{app.path_prefix}
 								</div>
-								<Button
-									variant="destructive"
-									size="sm"
-									disabled={busy}
-									onclick={() => handleDeleteProxy(app.id)}
-								>
-									{confirmDeleteId === app.id ? 'Confirm Delete' : 'Delete'}
-								</Button>
+								<div class="flex flex-wrap gap-2">
+									<Button
+										variant="outline"
+										size="sm"
+										disabled={busy}
+										onclick={() => openIconDrawer(iconKey, app.name, app.icon_url)}
+									>
+										Icon
+									</Button>
+									<Button
+										variant="destructive"
+										size="sm"
+										disabled={busy}
+										onclick={() => handleDeleteProxy(app.id)}
+									>
+										{confirmDeleteId === app.id ? 'Confirm Delete' : 'Delete'}
+									</Button>
+								</div>
 							</div>
 						{/each}
 					</div>
@@ -668,7 +799,15 @@
 									<TableCell class="text-xs text-muted-foreground">
 										{entry.last_synced_at ?? entry.updated_at}
 									</TableCell>
-									<TableCell class="text-right">
+									<TableCell class="space-x-2 text-right">
+										<Button
+											variant="outline"
+											size="sm"
+											disabled={busy}
+											onclick={() => openIconDrawer(entry.app_id, entry.display_name)}
+										>
+											Icon
+										</Button>
 										<Button variant="outline" size="sm" onclick={() => openSyncFor(entry)}>
 											Sync
 										</Button>
@@ -916,4 +1055,58 @@
 			<Button type="submit" disabled={busy}>{busy ? 'Syncing...' : 'Run Sync'}</Button>
 		</div>
 	</form>
+</SlideDrawer>
+
+<SlideDrawer
+	open={iconDrawerOpen}
+	title="Application Icon (256×256)"
+	subtitle={iconAppName ? `${iconAppName} (${iconAppId})` : iconAppId}
+	error={drawerError}
+	onClose={() => (iconDrawerOpen = false)}
+>
+	<div class="space-y-5">
+		<div class="flex items-center gap-4">
+			{#if iconCurrentUrl}
+				<img
+					src={iconCurrentUrl}
+					alt="{iconAppName} icon"
+					class="h-24 w-24 rounded-xl border border-border object-cover"
+				/>
+			{:else}
+				<div
+					class="flex h-24 w-24 items-center justify-center rounded-xl border border-dashed border-border bg-muted text-muted-foreground"
+				>
+					<ImageIcon class="size-7" aria-hidden="true" />
+				</div>
+			{/if}
+			<div class="space-y-1 text-xs">
+				<div class="font-medium text-foreground">PNG / JPEG / WebP / GIF</div>
+				<p class="text-muted-foreground">
+					Server-resized cleanly into an exact 256×256 PNG stored per tenant and displayed on user
+					app launcher cards.
+				</p>
+			</div>
+		</div>
+
+		<div class="flex flex-wrap gap-2">
+			<label
+				class="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
+			>
+				<Upload class="size-3.5" aria-hidden="true" />
+				<span>Upload Icon</span>
+				<input
+					type="file"
+					accept="image/png,image/jpeg,image/webp,image/gif"
+					class="sr-only"
+					disabled={busy}
+					onchange={handleUploadAppIcon}
+				/>
+			</label>
+			{#if iconCurrentUrl}
+				<Button variant="destructive" size="sm" disabled={busy} onclick={handleRemoveAppIcon}>
+					Remove Icon
+				</Button>
+			{/if}
+		</div>
+	</div>
 </SlideDrawer>

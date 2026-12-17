@@ -2142,6 +2142,7 @@ async fn proxy_bot_policy_delegation_depth_cycle_guards_and_cleanup_reaper_work(
             expired_device_codes: 1,
             expired_agent_grants: 1,
             expired_revoked_tokens: 1,
+            disabled_inactive_users: 0,
         }
     );
     assert_eq!(report.total(), 4);

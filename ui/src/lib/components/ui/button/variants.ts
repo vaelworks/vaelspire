@@ -6,7 +6,8 @@ export const buttonVariants = tv({
 	base: "inline-flex shrink-0 items-center justify-center gap-2 rounded-md text-sm font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 cursor-pointer",
 	variants: {
 		variant: {
-			default: 'bg-primary text-primary-foreground hover:opacity-90 border border-primary/40',
+			default:
+				'bg-primary text-primary-foreground hover:bg-[var(--vael-accent-hover)] border border-primary/40',
 			destructive:
 				'bg-destructive/15 text-destructive border border-destructive/40 hover:bg-destructive/25',
 			outline: 'border border-border bg-card text-foreground hover:bg-muted hover:border-input',

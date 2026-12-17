@@ -25,6 +25,7 @@ ed25519-dalek.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex = "0.4"
+image.workspace = true
 laravel-rust.workspace = true
 lettre.workspace = true
 mime_guess = { version = "2", optional = true }

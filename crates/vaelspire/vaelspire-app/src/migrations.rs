@@ -915,6 +915,193 @@ fn federation_module(
     )
 }
 
+#[allow(clippy::too_many_lines)]
+fn add_profile_tables(b: SchemaBuilder, dialect: Dialect, if_not_exists: bool) -> SchemaBuilder {
+    let b = add_table(b, dialect, "vs_tenant_profile_policy", if_not_exists, |t| {
+        id_col(t, "tenant_id").primary();
+        t.big_integer("require_name").default(0);
+        t.big_integer("require_dob").default(0);
+        t.big_integer("require_phone").default(0);
+        t.big_integer("require_address").default(0);
+        t.big_integer("require_country").default(0);
+        t.big_integer("require_pseudonym").default(0);
+        t.big_integer("allow_pseudonym_login").default(1);
+        t.big_integer("allow_gravatar").default(1);
+        t.big_integer("inactivity_disable_days").default(0);
+        t.string("default_delete_mode").length(16).default("soft");
+        ts_col(t, "updated_at");
+    });
+
+    let b = add_table(b, dialect, "vs_user_profile", if_not_exists, |t| {
+        id_col(t, "user_id").primary();
+        id_col(t, "tenant_id");
+        t.string("first_name").length(128).default("");
+        t.string("middle_name").length(128).default("");
+        t.string("last_name").length(128).default("");
+        t.string("pseudonym").length(64).nullable();
+        t.string("pseudonym_normalized").length(64).nullable();
+        t.string("date_of_birth").length(16).nullable();
+        t.string("country").length(8).nullable();
+        t.string("avatar_mode").length(16).default("none");
+        t.long_text("avatar_png_b64").nullable();
+        t.string("avatar_sha256").length(64).nullable();
+        t.text("social_links_json").default("[]");
+        t.string("lifecycle_status").length(24).default("active");
+        t.string("status_reason").length(512).default("");
+        ts_col(t, "locked_until").nullable();
+        ts_col(t, "deleted_at").nullable();
+        t.string("deletion_mode").length(16).nullable();
+        ts_col(t, "last_activity_at").nullable();
+        ts_col(t, "updated_at");
+        index_opts(
+            t.index(["tenant_id", "pseudonym_normalized"])
+                .name("idx_vs_user_profile_pseudonym"),
+            dialect,
+            if_not_exists,
+        );
+        index_opts(
+            t.index(["tenant_id", "lifecycle_status"])
+                .name("idx_vs_user_profile_lifecycle"),
+            dialect,
+            if_not_exists,
+        );
+    });
+
+    let b = add_table(b, dialect, "vs_user_email", if_not_exists, |t| {
+        id_col(t, "id").primary();
+        id_col(t, "user_id");
+        id_col(t, "tenant_id");
+        t.string("email").length(320);
+        t.string("email_normalized").length(255);
+        t.big_integer("is_primary").default(0);
+        ts_col(t, "verified_at").nullable();
+        t.string("verify_token_hash").length(64).nullable();
+        ts_col(t, "verify_expires_at").nullable();
+        ts_col(t, "created_at");
+        ts_col(t, "updated_at");
+        index_opts(
+            t.index(["tenant_id", "user_id"])
+                .name("idx_vs_user_email_user"),
+            dialect,
+            if_not_exists,
+        );
+        index_opts(
+            t.unique(["tenant_id", "email_normalized"])
+                .name("vs_user_email_uniq"),
+            dialect,
+            if_not_exists,
+        );
+    });
+
+    let b = add_table(b, dialect, "vs_user_phone", if_not_exists, |t| {
+        id_col(t, "id").primary();
+        id_col(t, "user_id");
+        id_col(t, "tenant_id");
+        t.string("phone_e164").length(32);
+        t.string("label").length(32).default("mobile");
+        t.big_integer("is_primary").default(0);
+        ts_col(t, "verified_at").nullable();
+        ts_col(t, "created_at");
+        ts_col(t, "updated_at");
+        index_opts(
+            t.index(["tenant_id", "user_id"])
+                .name("idx_vs_user_phone_user"),
+            dialect,
+            if_not_exists,
+        );
+        index_opts(
+            t.index(["tenant_id", "phone_e164"])
+                .name("idx_vs_user_phone_e164"),
+            dialect,
+            if_not_exists,
+        );
+    });
+
+    let b = add_table(b, dialect, "vs_user_address", if_not_exists, |t| {
+        id_col(t, "id").primary();
+        id_col(t, "user_id");
+        id_col(t, "tenant_id");
+        t.string("label").length(64).default("");
+        t.text("tags_json").default("[]");
+        t.string("recipient_name").length(160).default("");
+        t.string("line1").length(256);
+        t.string("line2").length(256).default("");
+        t.string("city").length(128);
+        t.string("region").length(128).default("");
+        t.string("postal_code").length(32).default("");
+        t.string("country").length(8);
+        t.big_integer("is_default").default(0);
+        ts_col(t, "created_at");
+        ts_col(t, "updated_at");
+        index_opts(
+            t.index(["tenant_id", "user_id"])
+                .name("idx_vs_user_address_user"),
+            dialect,
+            if_not_exists,
+        );
+    });
+
+    let b = add_table(b, dialect, "vs_app_icon", if_not_exists, |t| {
+        id_col(t, "tenant_id");
+        t.string("app_id").length(255);
+        t.long_text("icon_png_b64");
+        t.string("icon_sha256").length(64);
+        ts_col(t, "updated_at");
+        t.primary(["tenant_id", "app_id"]);
+    });
+
+    add_table(
+        b,
+        dialect,
+        "vs_forensic_identity_hash",
+        if_not_exists,
+        |t| {
+            id_col(t, "id").primary();
+            id_col(t, "tenant_id");
+            id_col(t, "user_id");
+            t.string("identity_kind").length(16);
+            t.string("identity_hash").length(64);
+            t.string("deletion_mode").length(16);
+            t.string("reason").length(256).default("");
+            ts_col(t, "recorded_at");
+            index_opts(
+                t.index(["tenant_id", "identity_kind", "identity_hash"])
+                    .name("idx_vs_forensic_hash_lookup"),
+                dialect,
+                if_not_exists,
+            );
+            index_opts(
+                t.index(["tenant_id", "user_id"])
+                    .name("idx_vs_forensic_hash_user"),
+                dialect,
+                if_not_exists,
+            );
+        },
+    )
+}
+
+fn profiles_module() -> Result<MigrationModule, MigrationRegistryError> {
+    compile_module(
+        "vaelspire_profiles",
+        "vaelspire/profiles/v1",
+        true,
+        &[
+            "vs_tenant_profile_policy",
+            "vs_user_profile",
+            "vs_user_email",
+            "vs_user_phone",
+            "vs_user_address",
+            "vs_app_icon",
+            "vs_forensic_identity_hash",
+        ],
+        |dialect| {
+            SchemaMigrations::new().migration(1, "vaelspire_profiles", |b| {
+                add_profile_tables(b, dialect, false)
+            })
+        },
+    )
+}
+
 #[cfg(test)]
 fn module_compiled_migrations(
     cfg: &VaelspireBootstrapConfig,
@@ -990,6 +1177,12 @@ fn module_compiled_migrations(
             }),
         ));
     }
+    specs.push((
+        "vaelspire_profiles",
+        SchemaMigrations::new().migration(1, "vaelspire_profiles", |b| {
+            add_profile_tables(b, dialect, false)
+        }),
+    ));
     specs
         .into_iter()
         .map(|(name, sm)| (name, sm.compile(dialect).expect("compile schema")))
@@ -1013,6 +1206,7 @@ pub fn vaelspire_migration_modules(
         branding_module()?,
         mail_module()?,
         federation_module(cfg)?,
+        profiles_module()?,
     ])
 }
 
@@ -1108,6 +1302,7 @@ mod tests {
                 "vaelspire_branding",
                 "vaelspire_mail",
                 "vaelspire_oidc",
+                "vaelspire_profiles",
                 "vaelspire_proxy",
                 "vaelspire_rbac",
             ]
@@ -1182,8 +1377,8 @@ mod tests {
         cfg.enable_saml = true;
         cfg.enable_bots = true;
 
-        let modules = vaelspire_migration_modules(&cfg).expect("compile all 9 modules");
-        assert_eq!(modules.len(), 9);
+        let modules = vaelspire_migration_modules(&cfg).expect("compile all 10 modules");
+        assert_eq!(modules.len(), 10);
         for dialect in ALL_DIALECTS {
             for module in &modules {
                 assert!(
@@ -1228,8 +1423,8 @@ mod tests {
             .expect("sqlite connection");
         let report = apply_vaelspire_migrations(&manager, &cfg)
             .await
-            .expect("apply all 9 modules up");
-        assert_eq!(report.applied_modules.len(), 9);
+            .expect("apply all 10 modules up");
+        assert_eq!(report.applied_modules.len(), 10);
         assert_eq!(report.skipped_disabled, Vec::<String>::new());
 
         let registry = build_vaelspire_migration_registry(&cfg).expect("build registry");

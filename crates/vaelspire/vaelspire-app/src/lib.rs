@@ -24,8 +24,8 @@ use serde_json::json;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::Semaphore;
 use url::Url;
-use vaelx_auth_core::Id;
 use vaelx_auth_core::privacy::{AuditIpMode, PiiLogMode};
+use vaelx_auth_core::{Id, Timestamp};
 use vaelx_laravel_auth::{TokenKind, VaelAuth, VaelAuthConfig, VaelAuthExt as _, VaelUserModel};
 use vaelx_laravel_config::NeotalesConfigExt as _;
 use vaelx_laravel_dbapi::{DbapiExt as _, DbapiManager};
@@ -45,12 +45,14 @@ pub(crate) mod http_util;
 pub mod jwt_idp;
 pub mod ldap;
 pub mod mail;
+pub mod media;
 pub mod metrics;
 pub mod migrations;
 pub mod oauth2_idp;
 pub mod oidc_http;
 pub mod org;
 pub mod portal;
+pub mod profiles;
 pub mod proxy;
 pub mod rbac;
 pub mod routes;
@@ -76,9 +78,19 @@ pub use config::{
 pub use jwt_idp::JwtIdpConfig;
 pub use ldap::LdapIdpConfig;
 pub use mail::{EmailMessage, MailProviderKind, MailProviderView};
+pub use media::{
+    ICON_DIMENSION, MAX_ICON_UPLOAD_BYTES, NormalizedIcon, gravatar_url_for_email,
+    normalize_icon_to_256_png,
+};
 pub use metrics::{ForwardAuthMethod, Metrics};
 pub use oauth2_idp::OAuth2IdpConfig;
 pub use org::{EmailPolicy, OrgDomain, OrgIdp, OrgPolicy};
+pub use profiles::{
+    AccountLifecycleStatus, AvatarMode, ForensicIdentityKind, ForensicMatch, SocialLink,
+    TenantProfilePolicy, UserAddressEntry, UserEmailEntry, UserPhoneEntry, UserProfileView,
+    forensic_identity_hash, normalize_e164_phone, restore_soft_deleted_user, soft_delete_user,
+    sweep_inactive_accounts,
+};
 pub use proxy::ProxyApp;
 pub use rbac::{AppPermission, AppRegistryEntry, AppRole, EffectiveAccess, RbacGroup};
 pub use routes::VaelspireRoutes;
@@ -541,6 +553,211 @@ impl BotPolicyMiddleware {
     }
 }
 
+/// Enforces account lifecycle checks (`locked`, `banned`, `disabled`, `soft_deleted`, `forgotten`),
+/// resolves secondary emails or enabled pseudonyms to primary emails on sign-in, and records
+/// signup profile defaults regardless of whether `enable_bots` is enabled.
+#[derive(Clone)]
+struct AccountLifecycleMiddleware {
+    state: VaelspireState,
+    sign_in_path: String,
+    sign_up_path: String,
+    passkey_login_begin_path: String,
+}
+
+impl AccountLifecycleMiddleware {
+    async fn handle_sign_in_or_passkey(
+        &self,
+        pool: &dyn Pool,
+        auth: &VaelAuth,
+        request: Request,
+        next: Next,
+        is_sign_in: bool,
+    ) -> laravel::Result<Response> {
+        let headers = request.headers().clone();
+        let mut http_req = request.into_http();
+        let orig_body = std::mem::replace(http_req.body_mut(), laravel::axum::body::Body::empty());
+        let Ok(bytes) = laravel::axum::body::to_bytes(orig_body, 64 * 1024).await else {
+            return Ok(http_util::fail(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ));
+        };
+
+        let mut payload = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+        let identifier_opt = payload.as_ref().and_then(|v| {
+            v.get("email")
+                .or_else(|| v.get("identifier"))
+                .or_else(|| v.get("username"))
+                .or_else(|| v.get("pseudonym"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+
+        let mut resolved_user: Option<(Id, Id, String)> = None;
+        let mut rewritten_bytes: Option<Vec<u8>> = None;
+        if let Some(ref ident) = identifier_opt
+            && let Ok(scoped) = auth.resolve_for_headers(&headers).await
+        {
+            let tid = scoped.tenant_id();
+            match profiles::resolve_login_identifier(pool, tid, ident).await {
+                Ok(Some((uid, primary_email))) => {
+                    if let Err((status, msg)) =
+                        profiles::check_login_allowed(pool, tid, uid, Timestamp::now_utc()).await
+                    {
+                        return Ok(http_util::fail(status, msg));
+                    }
+                    if let Some(serde_json::Value::Object(ref mut obj)) = payload {
+                        let needs_rewrite = obj
+                            .get("email")
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(|e| !e.trim().eq_ignore_ascii_case(&primary_email));
+                        if needs_rewrite {
+                            obj.insert(
+                                "email".to_owned(),
+                                serde_json::Value::String(primary_email.clone()),
+                            );
+                            if let Ok(encoded) =
+                                serde_json::to_vec(&serde_json::Value::Object(std::mem::take(obj)))
+                            {
+                                rewritten_bytes = Some(encoded);
+                            }
+                        }
+                    }
+                    resolved_user = Some((tid, uid, primary_email));
+                }
+                Ok(None) => {}
+                Err((status, msg)) => return Ok(http_util::fail(status, msg)),
+            }
+        }
+
+        let body_bytes = match rewritten_bytes {
+            Some(encoded) => {
+                if let Ok(len_hv) = HeaderValue::from_str(&encoded.len().to_string()) {
+                    http_req
+                        .headers_mut()
+                        .insert(header::CONTENT_LENGTH, len_hv);
+                } else {
+                    http_req.headers_mut().remove(header::CONTENT_LENGTH);
+                }
+                encoded
+            }
+            None => bytes.to_vec(),
+        };
+        *http_req.body_mut() = laravel::axum::body::Body::from(body_bytes);
+        let response = next.run(Request::from_http(http_req)).await;
+        if is_sign_in
+            && response.status() == StatusCode::OK
+            && let Some((tid, uid, primary_email)) = resolved_user
+        {
+            profiles::touch_user_activity(pool, tid, uid, Timestamp::now_utc()).await;
+            profiles::ensure_primary_email_synced(pool, tid, uid, &primary_email, None).await;
+        }
+        Ok(response)
+    }
+
+    async fn handle_sign_up(
+        &self,
+        pool: &dyn Pool,
+        auth: &VaelAuth,
+        request: Request,
+        next: Next,
+    ) -> laravel::Result<Response> {
+        let headers = request.headers().clone();
+        let mut http_req = request.into_http();
+        let orig_body = std::mem::replace(http_req.body_mut(), laravel::axum::body::Body::empty());
+        let Ok(bytes) = laravel::axum::body::to_bytes(orig_body, 64 * 1024).await else {
+            return Ok(http_util::fail(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ));
+        };
+
+        let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+        let email_opt = parsed.as_ref().and_then(|v| {
+            v.get("email")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+        let pseudo_opt = parsed.as_ref().and_then(|v| {
+            v.get("pseudonym")
+                .or_else(|| v.get("username"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+
+        let mut scoped_tid = None;
+        if let Ok(scoped) = auth.resolve_for_headers(&headers).await {
+            let tid = scoped.tenant_id();
+            scoped_tid = Some(tid);
+            let policy = profiles::load_profile_policy(pool, tid).await;
+            if policy.require_pseudonym && pseudo_opt.is_none() {
+                return Ok(http_util::fail(
+                    StatusCode::BAD_REQUEST,
+                    "pseudonym is required by organization policy",
+                ));
+            }
+            if let Some(ref p) = pseudo_opt
+                && let Err(msg) = profiles::validate_pseudonym(p)
+            {
+                return Ok(http_util::fail(StatusCode::BAD_REQUEST, msg));
+            }
+        }
+
+        *http_req.body_mut() = laravel::axum::body::Body::from(bytes);
+        let response = next.run(Request::from_http(http_req)).await;
+        if response.status().is_success()
+            && let (Some(email), Some(tid)) = (email_opt, scoped_tid)
+            && let Ok(Some(user)) = VaelUserModel::find_by_email(pool, tid, &email).await
+        {
+            let _ = profiles::apply_signup_profile_fields(
+                pool,
+                tid,
+                user.id,
+                &user.email,
+                pseudo_opt.as_deref(),
+                Timestamp::now_utc(),
+            )
+            .await;
+        }
+        Ok(response)
+    }
+}
+
+impl Middleware for AccountLifecycleMiddleware {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let (Some(dbapi), Some(auth)) = (self.state.dbapi.get(), self.state.auth.get()) else {
+            return Ok(next.run(request).await);
+        };
+        let Ok(pool) = dbapi.default_pool() else {
+            return Ok(next.run(request).await);
+        };
+        let method = request.method().clone();
+        let path = request.uri().path().to_owned();
+        if method == Method::POST {
+            if path == self.sign_in_path {
+                return self
+                    .handle_sign_in_or_passkey(&*pool, auth, request, next, true)
+                    .await;
+            }
+            if path == self.passkey_login_begin_path {
+                return self
+                    .handle_sign_in_or_passkey(&*pool, auth, request, next, false)
+                    .await;
+            }
+            if path == self.sign_up_path {
+                return self.handle_sign_up(&*pool, auth, request, next).await;
+            }
+        }
+        Ok(next.run(request).await)
+    }
+}
+
 impl Middleware for BotPolicyMiddleware {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         if !self.state.config.enable_bots {
@@ -751,6 +968,7 @@ fn attach_proof_delivery(auth_cfg: VaelAuthConfig, state: VaelspireState) -> Vae
 /// # Errors
 /// Returns [`VaelspireAppError`] if cryptographic key validation, database configuration,
 /// layered config hydration, or runtime engine initialization fails.
+#[allow(clippy::too_many_lines)]
 pub fn build_application(
     config: VaelspireBootstrapConfig,
 ) -> Result<Application, VaelspireAppError> {
@@ -771,6 +989,8 @@ pub fn build_application(
     let sign_up_path = join_route_path(&config.routes.auth_prefix, "/sign-up");
     let email_change_path = join_route_path(&config.routes.auth_prefix, "/email/change");
     let password_change_path = join_route_path(&config.routes.auth_prefix, "/password/change");
+    let passkey_login_begin_path =
+        join_route_path(&config.routes.auth_prefix, "/passkey/login/begin");
     let api_prefix = config.routes.api_prefix.clone();
 
     let csrf_mw = build_csrf_middleware(&config);
@@ -786,6 +1006,12 @@ pub fn build_application(
 
     let state = VaelspireState::initialize(config).map_err(VaelspireAppError::Init)?;
     let auth_cfg = attach_proof_delivery(auth_cfg, state.clone());
+    let lifecycle_mw = AccountLifecycleMiddleware {
+        state: state.clone(),
+        sign_in_path: sign_in_path.clone(),
+        sign_up_path: sign_up_path.clone(),
+        passkey_login_begin_path,
+    };
     let bot_mw = BotPolicyMiddleware {
         state: state.clone(),
         sign_up_path: sign_up_path.clone(),
@@ -840,6 +1066,7 @@ pub fn build_application(
                     audit_ip_mode,
                 });
                 web.append(csrf_mw);
+                web.append(lifecycle_mw);
                 web.append(bot_mw);
                 if let Some(t) = throttle_mw {
                     web.append(t);

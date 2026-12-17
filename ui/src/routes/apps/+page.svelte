@@ -127,7 +127,16 @@
 				<Card class="justify-between gap-4 p-5">
 					<div class="min-w-0 space-y-1.5">
 						<div class="flex items-start justify-between gap-2">
-							<h2 class="truncate text-base font-semibold text-foreground">{app.name}</h2>
+							<div class="flex min-w-0 items-center gap-2.5">
+								{#if app.icon_url}
+									<img
+										src={app.icon_url}
+										alt=""
+										class="h-10 w-10 shrink-0 rounded-lg border border-border object-cover"
+									/>
+								{/if}
+								<h2 class="truncate text-base font-semibold text-foreground">{app.name}</h2>
+							</div>
 							<Badge variant="secondary" class="shrink-0">
 								{formatAppKind(app.kind)}
 							</Badge>

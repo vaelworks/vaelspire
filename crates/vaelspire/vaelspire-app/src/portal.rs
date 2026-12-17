@@ -92,7 +92,7 @@ pub(crate) fn like_pattern(term: &str) -> String {
     escaped
 }
 
-fn dialect_time_param(pool: &dyn Pool, value: Timestamp) -> Result<Parameter, DbError> {
+pub(crate) fn dialect_time_param(pool: &dyn Pool, value: Timestamp) -> Result<Parameter, DbError> {
     match pool.dialect() {
         Some(Dialect::Sqlite | Dialect::LibSql) | None => {
             let fmt = time::macros::format_description!(
@@ -177,6 +177,8 @@ pub struct PortalAppEntry {
     pub slug: Option<String>,
     /// Whether RBAC permissions or roles are managed declaratively by the app.
     pub managed_rbac: bool,
+    /// Optional uploaded `256×256` PNG icon URL.
+    pub icon_url: Option<String>,
 }
 
 fn format_proxy_launch_url(
@@ -239,7 +241,7 @@ fn proxy_app_allowed(
 }
 
 pub(crate) async fn portal_me(
-    _state: Inject<VaelspireState>,
+    state: Inject<VaelspireState>,
     auth: Inject<VaelAuth>,
     dbapi: Inject<DbapiManager>,
     request: Request,
@@ -280,10 +282,39 @@ pub(crate) async fn portal_me(
             .unwrap_or_default()
     };
 
+    let (pseudonym, first_name, last_name, avatar_url) = if let Some(p) = pool.as_deref() {
+        crate::profiles::touch_user_activity(
+            p,
+            home_auth.tenant_id(),
+            user.id,
+            Timestamp::now_utc(),
+        )
+        .await;
+        let policy = crate::profiles::load_profile_policy(p, home_auth.tenant_id()).await;
+        let prof = crate::profiles::load_user_profile_row(p, user.id)
+            .await
+            .unwrap_or_default();
+        let url = crate::profiles::compute_avatar_url(
+            &state.config.routes.api_prefix,
+            user.id,
+            &email,
+            prof.avatar_mode,
+            prof.avatar_sha256.as_deref(),
+            policy.allow_gravatar,
+        );
+        (prof.pseudonym, prof.first_name, prof.last_name, url)
+    } else {
+        (None, String::new(), String::new(), None)
+    };
+
     ok_json(json!({
         "user": {
             "id": user.id.to_string(),
             "email": email,
+            "pseudonym": pseudonym,
+            "first_name": first_name,
+            "last_name": last_name,
+            "avatar_url": avatar_url,
         },
         "tier": tier,
         "is_super_admin": is_super_admin,
@@ -309,6 +340,7 @@ async fn collect_portal_proxy_apps(
     access: &crate::rbac::EffectiveAccess,
     is_super_admin: bool,
     registries: &BTreeMap<String, AppRegistryEntry>,
+    icon_hashes: &BTreeMap<String, String>,
 ) -> (
     Vec<PortalAppEntry>,
     BTreeMap<String, String>,
@@ -349,8 +381,15 @@ async fn collect_portal_proxy_apps(
                 .get(cid)
                 .is_some_and(|reg| reg.permissions_managed_by_app || reg.roles_managed_by_app)
         });
+        let entry_id = p.app_id.clone().unwrap_or_else(|| p.slug.clone());
+        let icon_url = icon_hashes
+            .get(&entry_id)
+            .or_else(|| icon_hashes.get(&p.slug))
+            .map(|sha| {
+                crate::profiles::build_app_icon_url(&state.config.routes.api_prefix, &entry_id, sha)
+            });
         entries.push(PortalAppEntry {
-            id: p.app_id.clone().unwrap_or_else(|| p.slug.clone()),
+            id: entry_id,
             name: p.name,
             kind: if p.app_id.is_some() {
                 "hybrid"
@@ -361,16 +400,19 @@ async fn collect_portal_proxy_apps(
             app_id: p.app_id,
             slug: Some(p.slug),
             managed_rbac,
+            icon_url,
         });
     }
     (entries, linked_allowed, linked_denied)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn append_portal_oidc_apps(
     state: &VaelspireState,
     pool: &dyn Pool,
     active_tid: Id,
     registries: &BTreeMap<String, AppRegistryEntry>,
+    icon_hashes: &BTreeMap<String, String>,
     linked_allowed: &BTreeMap<String, String>,
     linked_denied: &BTreeSet<String>,
     entries: &mut Vec<PortalAppEntry>,
@@ -421,6 +463,9 @@ async fn append_portal_oidc_apps(
             .map_or(c.name, ToOwned::to_owned);
         let managed_rbac =
             reg.is_some_and(|r| r.permissions_managed_by_app || r.roles_managed_by_app);
+        let icon_url = icon_hashes.get(&c.client_id).map(|sha| {
+            crate::profiles::build_app_icon_url(&state.config.routes.api_prefix, &c.client_id, sha)
+        });
         seen_app_ids.insert(c.client_id.clone());
         entries.push(PortalAppEntry {
             id: c.client_id.clone(),
@@ -430,6 +475,7 @@ async fn append_portal_oidc_apps(
             app_id: Some(c.client_id),
             slug: None,
             managed_rbac,
+            icon_url,
         });
     }
 }
@@ -463,6 +509,7 @@ pub(crate) async fn portal_apps(
             .into_iter()
             .map(|r| (r.app_id.clone(), r))
             .collect();
+    let icon_hashes = crate::profiles::list_app_icon_hashes(&*pool, active_tid).await;
 
     let (mut entries, linked_allowed, linked_denied) = collect_portal_proxy_apps(
         &state,
@@ -471,6 +518,7 @@ pub(crate) async fn portal_apps(
         &access,
         is_super_admin,
         &registries,
+        &icon_hashes,
     )
     .await;
     append_portal_oidc_apps(
@@ -478,6 +526,7 @@ pub(crate) async fn portal_apps(
         &*pool,
         active_tid,
         &registries,
+        &icon_hashes,
         &linked_allowed,
         &linked_denied,
         &mut entries,
@@ -674,22 +723,32 @@ pub(crate) async fn admin_list_users(
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error");
     };
     let from_clause = if state.config.enable_bots {
-        "FROM auth_user u LEFT JOIN vs_user_account_meta m ON m.user_id = u.id AND m.tenant_id = u.tenant_id"
+        "FROM auth_user u \
+         LEFT JOIN vs_user_account_meta m ON m.user_id = u.id AND m.tenant_id = u.tenant_id \
+         LEFT JOIN vs_user_profile p ON p.user_id = u.id AND p.tenant_id = u.tenant_id"
     } else {
-        "FROM auth_user u"
+        "FROM auth_user u LEFT JOIN vs_user_profile p ON p.user_id = u.id AND p.tenant_id = u.tenant_id"
     };
 
-    let mut predicates = vec![
-        "u.tenant_id = ?".to_owned(),
-        "u.deleted_at IS NULL".to_owned(),
-    ];
+    let mut predicates = vec!["u.tenant_id = ?".to_owned()];
+    if status_filter.as_deref() != Some("forgotten") {
+        predicates.push("u.deleted_at IS NULL".to_owned());
+    }
     let mut params = vec![tid_p];
 
     if let Some(ref st) = status_filter {
         let Ok(p) = text_param(st) else {
             return fail(StatusCode::BAD_REQUEST, "invalid status filter");
         };
-        predicates.push("LOWER(u.status) = ?".to_owned());
+        if st == "forgotten" {
+            predicates.push(
+                "(u.deleted_at IS NOT NULL OR LOWER(COALESCE(p.lifecycle_status, '')) = ?)"
+                    .to_owned(),
+            );
+        } else {
+            predicates
+                .push("LOWER(COALESCE(NULLIF(p.lifecycle_status, ''), u.status)) = ?".to_owned());
+        }
         params.push(p);
     }
 
@@ -709,18 +768,28 @@ pub(crate) async fn admin_list_users(
 
     if !query.search.is_empty() {
         let pat = like_pattern(&query.search);
-        let Ok(p1) = text_param(&pat) else {
-            return fail(StatusCode::BAD_REQUEST, "invalid search term");
-        };
-        let Ok(p2) = text_param(&pat) else {
+        let (Ok(p1), Ok(p2), Ok(p3), Ok(p4), Ok(p5)) = (
+            text_param(&pat),
+            text_param(&pat),
+            text_param(&pat),
+            text_param(&pat),
+            text_param(&pat),
+        ) else {
             return fail(StatusCode::BAD_REQUEST, "invalid search term");
         };
         predicates.push(
-            "(LOWER(u.email) LIKE ? ESCAPE '!' OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '!')"
+            "(LOWER(u.email) LIKE ? ESCAPE '!' \
+              OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '!' \
+              OR LOWER(COALESCE(p.pseudonym, '')) LIKE ? ESCAPE '!' \
+              OR LOWER(COALESCE(p.first_name, '')) LIKE ? ESCAPE '!' \
+              OR LOWER(COALESCE(p.last_name, '')) LIKE ? ESCAPE '!')"
                 .to_owned(),
         );
         params.push(p1);
         params.push(p2);
+        params.push(p3);
+        params.push(p4);
+        params.push(p5);
     }
 
     let where_sql = predicates.join(" AND ");
@@ -729,7 +798,7 @@ pub(crate) async fn admin_list_users(
 
     let sort_col = match query.sort.as_str() {
         "created_at" => "u.created_at",
-        "status" => "u.status",
+        "status" => "COALESCE(NULLIF(p.lifecycle_status, ''), u.status)",
         "display_name" => "u.display_name",
         _ => "u.email",
     };
@@ -741,6 +810,17 @@ pub(crate) async fn admin_list_users(
     let base_sql = format!(
         "SELECT u.id, u.tenant_id, u.email, u.username, u.display_name, u.status, \
          u.email_verified_at, u.last_login_at, u.created_at, u.updated_at, u.deleted_at, \
+         COALESCE(p.lifecycle_status, '') AS lifecycle_status, \
+         COALESCE(p.status_reason, '') AS status_reason, \
+         p.locked_until AS locked_until, \
+         p.deleted_at AS profile_deleted_at, \
+         p.deletion_mode AS deletion_mode, \
+         p.last_activity_at AS last_activity_at, \
+         p.pseudonym AS pseudonym, \
+         COALESCE(p.first_name, '') AS first_name, \
+         COALESCE(p.last_name, '') AS last_name, \
+         COALESCE(p.avatar_mode, 'none') AS avatar_mode, \
+         p.avatar_sha256 AS avatar_sha256, \
          {kind_select} {from_clause} WHERE {where_sql} ORDER BY {sort_col} {}",
         query.order_sql()
     );
@@ -753,6 +833,7 @@ pub(crate) async fn admin_list_users(
         );
     };
 
+    let profile_policy = crate::profiles::load_profile_policy(&*pool, scoped.tenant_id()).await;
     let mut users = Vec::with_capacity(rows.len());
     for row in &rows {
         let Ok(model) = <VaelUserModel as neotales_dbapi::FromRow>::from_row(row) else {
@@ -761,12 +842,57 @@ pub(crate) async fn admin_list_users(
         let account_kind = row
             .read::<String>("account_kind")
             .unwrap_or_else(|_| "human".to_owned());
+        let raw_lifecycle = row.read::<String>("lifecycle_status").unwrap_or_default();
+        let lifecycle_status = crate::profiles::effective_lifecycle_status(
+            &model.status,
+            &raw_lifecycle,
+            model.deleted_at.as_deref(),
+        );
+        let status_reason = row.read::<String>("status_reason").unwrap_or_default();
+        let locked_until = row.read::<Option<String>>("locked_until").ok().flatten();
+        let profile_deleted_at = row
+            .read::<Option<String>>("profile_deleted_at")
+            .ok()
+            .flatten()
+            .or_else(|| model.deleted_at.clone());
+        let deletion_mode = row.read::<Option<String>>("deletion_mode").ok().flatten();
+        let last_activity_at = row
+            .read::<Option<String>>("last_activity_at")
+            .ok()
+            .flatten()
+            .or_else(|| model.last_login_at.clone());
+        let pseudonym = row.read::<Option<String>>("pseudonym").ok().flatten();
+        let first_name = row.read::<String>("first_name").unwrap_or_default();
+        let last_name = row.read::<String>("last_name").unwrap_or_default();
+        let avatar_mode = crate::profiles::AvatarMode::parse(
+            &row.read::<String>("avatar_mode").unwrap_or_default(),
+        )
+        .unwrap_or(crate::profiles::AvatarMode::None);
+        let avatar_sha256 = row.read::<Option<String>>("avatar_sha256").ok().flatten();
+        let avatar_url = crate::profiles::compute_avatar_url(
+            &state.config.routes.api_prefix,
+            model.id,
+            &model.email,
+            avatar_mode,
+            avatar_sha256.as_deref(),
+            profile_policy.allow_gravatar,
+        );
         users.push(json!({
             "id": model.id.to_string(),
             "email": model.email,
             "username": model.username,
             "display_name": model.display_name,
             "status": model.status,
+            "lifecycle_status": lifecycle_status,
+            "status_reason": status_reason,
+            "locked_until": locked_until,
+            "deleted_at": profile_deleted_at,
+            "deletion_mode": deletion_mode,
+            "last_activity_at": last_activity_at,
+            "pseudonym": pseudonym,
+            "first_name": first_name,
+            "last_name": last_name,
+            "avatar_url": avatar_url,
             "account_kind": account_kind,
             "email_verified_at": model.email_verified_at,
             "last_login_at": model.last_login_at,
@@ -820,6 +946,27 @@ pub(crate) async fn admin_get_user(
     let access = resolve_effective_access(&*pool, scoped.tenant_id(), model.id, None)
         .await
         .unwrap_or_default();
+    let policy = crate::profiles::load_profile_policy(&*pool, scoped.tenant_id()).await;
+    let profile = crate::profiles::load_user_profile_row(&*pool, model.id)
+        .await
+        .unwrap_or_default();
+    let emails = crate::profiles::load_user_emails(&*pool, scoped.tenant_id(), model.id).await;
+    let phones = crate::profiles::load_user_phones(&*pool, scoped.tenant_id(), model.id).await;
+    let addresses =
+        crate::profiles::load_user_addresses(&*pool, scoped.tenant_id(), model.id).await;
+    let lifecycle_status = crate::profiles::effective_lifecycle_status(
+        &model.status,
+        &profile.lifecycle_status,
+        model.deleted_at.as_deref(),
+    );
+    let avatar_url = crate::profiles::compute_avatar_url(
+        &state.config.routes.api_prefix,
+        model.id,
+        &model.email,
+        profile.avatar_mode,
+        profile.avatar_sha256.as_deref(),
+        policy.allow_gravatar,
+    );
 
     ok_json(json!({
         "user": {
@@ -828,10 +975,27 @@ pub(crate) async fn admin_get_user(
             "username": model.username,
             "display_name": model.display_name,
             "status": model.status,
+            "lifecycle_status": lifecycle_status,
+            "status_reason": profile.status_reason,
+            "locked_until": profile.locked_until,
+            "deleted_at": profile.deleted_at.or_else(|| model.deleted_at.clone()),
+            "deletion_mode": profile.deletion_mode,
+            "last_activity_at": profile.last_activity_at.or_else(|| model.last_login_at.clone()),
+            "pseudonym": profile.pseudonym,
+            "first_name": profile.first_name,
+            "middle_name": profile.middle_name,
+            "last_name": profile.last_name,
+            "date_of_birth": profile.date_of_birth,
+            "country": profile.country,
+            "social_links": profile.social_links,
+            "avatar_url": avatar_url,
             "account_kind": account_kind,
             "email_verified_at": model.email_verified_at,
             "last_login_at": model.last_login_at,
             "created_at": model.created_at,
+            "emails": emails,
+            "phones": phones,
+            "addresses": addresses,
             "roles": access.roles,
             "permissions": access.permissions,
             "groups": access.groups,
@@ -842,6 +1006,12 @@ pub(crate) async fn admin_get_user(
 #[derive(Deserialize)]
 pub(crate) struct UpdateUserStatusBody {
     status: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    locked_until: Option<String>,
+    #[serde(default)]
+    lock_minutes: Option<u64>,
 }
 
 pub(crate) async fn admin_update_user(
@@ -867,33 +1037,59 @@ pub(crate) async fn admin_update_user(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let status = body.status.trim().to_ascii_lowercase();
-    if status != "active" && status != "disabled" {
+    let Some(parsed_status) = crate::profiles::AccountLifecycleStatus::parse(&body.status) else {
         return fail(
             StatusCode::BAD_REQUEST,
-            "status must be 'active' or 'disabled'",
+            "status must be active, locked, banned, or disabled",
+        );
+    };
+    if matches!(
+        parsed_status,
+        crate::profiles::AccountLifecycleStatus::SoftDeleted
+            | crate::profiles::AccountLifecycleStatus::Forgotten
+    ) {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "use DELETE /admin/users/{user_id} for soft or hard deletion",
         );
     }
-    let Ok(status_p) = text_param(&status) else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error");
+
+    let now = Timestamp::now_utc();
+    let computed_locked_until = if parsed_status == crate::profiles::AccountLifecycleStatus::Locked
+    {
+        body.locked_until.clone().or_else(|| {
+            body.lock_minutes.map(|mins| {
+                let clamped = i64::try_from(mins).unwrap_or(60).clamp(1, 525_600);
+                let target = now + time::Duration::minutes(clamped);
+                target
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default()
+            })
+        })
+    } else {
+        None
     };
-    let Ok(now_p) = dialect_time_param(&*pool, Timestamp::now_utc()) else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "timestamp error");
-    };
-    let (Ok(uid_p), Ok(tid_p)) = (id_param(uid), id_param(scoped.tenant_id())) else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "parameter error");
-    };
-    match exec(
+
+    match crate::profiles::set_account_lifecycle(
         &*pool,
-        "UPDATE auth_user SET status = ?, updated_at = ?, row_version = row_version + 1 \
-         WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL",
-        &[status_p, now_p, uid_p, tid_p],
+        Some(&scoped),
+        scoped.tenant_id(),
+        uid,
+        parsed_status,
+        &body.reason,
+        computed_locked_until.as_deref(),
+        now,
     )
     .await
     {
-        Ok(0) => fail(StatusCode::NOT_FOUND, "user not found"),
-        Ok(_) => ok_json(json!({ "id": uid.to_string(), "status": status })),
-        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "failed to update user"),
+        Ok(false) => fail(StatusCode::NOT_FOUND, "user not found"),
+        Ok(true) => ok_json(json!({
+            "id": uid.to_string(),
+            "status": parsed_status.as_str(),
+            "lifecycle_status": parsed_status.as_str(),
+            "locked_until": computed_locked_until,
+        })),
+        Err(msg) => fail(StatusCode::INTERNAL_SERVER_ERROR, &msg),
     }
 }
 

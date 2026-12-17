@@ -408,6 +408,8 @@ pub struct CleanupReport {
     pub expired_agent_grants: u64,
     /// Expired JTI revocation entries removed (whose underlying token expiry has passed).
     pub expired_revoked_tokens: u64,
+    /// Active accounts automatically disabled for exceeding inactivity timeout.
+    pub disabled_inactive_users: u64,
 }
 
 impl CleanupReport {
@@ -418,6 +420,7 @@ impl CleanupReport {
             + self.expired_device_codes
             + self.expired_agent_grants
             + self.expired_revoked_tokens
+            + self.disabled_inactive_users
     }
 }
 
@@ -463,11 +466,15 @@ pub async fn cleanup_expired_bot_artifacts(
         &now_str,
     )
     .await;
+    let disabled_inactive_users = crate::profiles::sweep_inactive_accounts(pool, None, None, now)
+        .await
+        .len() as u64;
     CleanupReport {
         expired_dcr_clients: expired_cids.len() as u64,
         expired_device_codes,
         expired_agent_grants,
         expired_revoked_tokens,
+        disabled_inactive_users,
     }
 }
 

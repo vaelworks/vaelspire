@@ -37,12 +37,33 @@
 	--radius-md: var(--vael-radius-md);
 	--radius-lg: var(--vael-radius-lg);
 
-	/* Non-cyan shadcn chart slots (amber, emerald, royal-indigo, crimson, purple) */
-	--color-chart-1: #d97706;
+	/* Non-cyan shadcn chart slots (orange, emerald, royal-indigo, crimson, purple) */
+	--color-chart-1: #ea580c;
 	--color-chart-2: #15803d;
 	--color-chart-3: #4338ca;
 	--color-chart-4: #be123c;
 	--color-chart-5: #6d28d9;
+}
+
+:root:not([data-vael-theme]),
+:root[data-vael-theme='obsidian-forge'] {
+	--vael-accent-solid: #f97316;
+	--vael-accent-hover: #ea580c;
+	--vael-accent-text: #fb923c;
+	--vael-accent-tint: rgba(234, 88, 12, 0.16);
+	--vael-focus-ring: #f97316;
+	--vael-text-on-accent: #0c0a09;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root[data-vael-theme='system'] {
+		--vael-accent-solid: #f97316;
+		--vael-accent-hover: #ea580c;
+		--vael-accent-text: #fb923c;
+		--vael-accent-tint: rgba(234, 88, 12, 0.16);
+		--vael-focus-ring: #f97316;
+		--vael-text-on-accent: #0c0a09;
+	}
 }
 
 @layer base {
@@ -51,6 +72,35 @@
 		color: var(--vael-text-primary);
 		font-family: var(--vael-font-sans);
 		min-height: 100vh;
+	}
+
+	:root:not([data-vael-theme]) body,
+	:root[data-vael-theme='obsidian-forge'] body {
+		background-image:
+			radial-gradient(ellipse 80% 50% at 50% -15%, rgba(220, 38, 38, 0.22), transparent),
+			radial-gradient(ellipse 60% 40% at 85% 10%, rgba(234, 88, 12, 0.14), transparent);
+	}
+
+	:root[data-vael-theme='parchment-forge'] body {
+		background-image:
+			radial-gradient(ellipse 80% 45% at 50% -15%, rgba(220, 38, 38, 0.08), transparent),
+			radial-gradient(ellipse 60% 35% at 85% 10%, rgba(234, 88, 12, 0.07), transparent);
+	}
+
+	@media (prefers-color-scheme: dark) {
+		:root[data-vael-theme='system'] body {
+			background-image:
+				radial-gradient(ellipse 80% 50% at 50% -15%, rgba(220, 38, 38, 0.22), transparent),
+				radial-gradient(ellipse 60% 40% at 85% 10%, rgba(234, 88, 12, 0.14), transparent);
+		}
+	}
+
+	@media (prefers-color-scheme: light) {
+		:root[data-vael-theme='system'] body {
+			background-image:
+				radial-gradient(ellipse 80% 45% at 50% -15%, rgba(220, 38, 38, 0.08), transparent),
+				radial-gradient(ellipse 60% 35% at 85% 10%, rgba(234, 88, 12, 0.07), transparent);
+		}
 	}
 
 	table {

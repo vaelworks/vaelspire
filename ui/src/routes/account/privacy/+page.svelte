@@ -76,8 +76,8 @@
 			<div class="max-w-xl space-y-1">
 				<CardTitle class="text-[var(--vael-accent-text)]">Export Personal Data</CardTitle>
 				<CardDescription>
-					Generates a portable JSON archive of your account profile, group memberships, roles, and
-					sessions.
+					Generates a portable JSON archive of your account profile, verified emails, E.164 phone
+					numbers, addresses, group memberships, roles, and sessions.
 				</CardDescription>
 			</div>
 			<Button variant="outline" disabled={busy} onclick={handleExport}>
@@ -102,8 +102,8 @@
 			<div class="max-w-xl space-y-1">
 				<CardTitle class="text-destructive">Erase Account (GDPR Right to Erasure)</CardTitle>
 				<CardDescription>
-					Irreversibly anonymizes personal identifiers and immediately revokes every session and API
-					key.
+					Irreversibly scrubs personal identifiers and revokes every session and API key. Uppercase
+					normalized SHA-256 identity hashes are retained strictly for forensic audit lookup.
 				</CardDescription>
 			</div>
 			<div class="flex items-center gap-2">

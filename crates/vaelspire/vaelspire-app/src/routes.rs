@@ -40,6 +40,7 @@ use crate::metrics::Metrics;
 use crate::oidc_http;
 use crate::org;
 use crate::portal;
+use crate::profiles;
 use crate::proxy;
 use crate::rbac;
 use crate::saml;
@@ -269,6 +270,52 @@ impl VaelspireRoutes {
         route.get("/admin/users", portal::admin_list_users);
         route.get("/admin/users/{user_id}", portal::admin_get_user);
         route.patch("/admin/users/{user_id}", portal::admin_update_user);
+        route.delete("/admin/users/{user_id}", profiles::admin_delete_user);
+        route.post(
+            "/admin/users/{user_id}/restore",
+            profiles::admin_restore_user,
+        );
+        route.post(
+            "/admin/users/inactivity-sweep",
+            profiles::admin_run_inactivity_sweep,
+        );
+        route.get("/admin/profile-policy", profiles::admin_get_profile_policy);
+        route.put(
+            "/admin/profile-policy",
+            profiles::admin_update_profile_policy,
+        );
+        route.post("/admin/forensics/lookup", profiles::admin_forensic_lookup);
+        route.put("/admin/apps/{app_id}/icon", profiles::admin_upload_app_icon);
+        route.delete("/admin/apps/{app_id}/icon", profiles::admin_delete_app_icon);
+        route.get("/apps/{app_id}/icon", profiles::get_app_icon);
+        route.get("/account/profile", profiles::get_own_profile);
+        route.put("/account/profile", profiles::update_own_profile);
+        route.put("/account/avatar", profiles::upload_own_avatar);
+        route.delete("/account/avatar", profiles::delete_own_avatar);
+        route.get("/users/{user_id}/avatar", profiles::get_user_avatar);
+        route.get("/account/emails", profiles::list_own_emails);
+        route.post("/account/emails", profiles::add_own_email);
+        route.post(
+            "/account/emails/verify",
+            profiles::confirm_email_verification,
+        );
+        route.post(
+            "/account/emails/{email_id}/verify-request",
+            profiles::request_email_verification,
+        );
+        route.post(
+            "/account/emails/{email_id}/primary",
+            profiles::set_primary_email,
+        );
+        route.delete("/account/emails/{email_id}", profiles::delete_own_email);
+        route.get("/account/phones", profiles::list_own_phones);
+        route.post("/account/phones", profiles::add_own_phone);
+        route.patch("/account/phones/{phone_id}", profiles::update_own_phone);
+        route.delete("/account/phones/{phone_id}", profiles::delete_own_phone);
+        route.get("/account/addresses", profiles::list_own_addresses);
+        route.post("/account/addresses", profiles::add_own_address);
+        route.patch("/account/addresses/{addr_id}", profiles::update_own_address);
+        route.delete("/account/addresses/{addr_id}", profiles::delete_own_address);
         route.get("/super/tenants", portal::super_list_tenants);
         route.post("/super/tenants", portal::super_create_tenant);
         route.patch("/super/tenants/{tenant_id}", portal::super_update_tenant);
@@ -607,6 +654,7 @@ async fn ready(auth: Inject<VaelAuth>, dbapi: Inject<DbapiManager>) -> Response 
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_discovery_endpoints(cfg: &VaelspireBootstrapConfig) -> BTreeMap<&'static str, String> {
     let r = &cfg.routes;
     let auth_prefix = normalize_prefix(&r.auth_prefix);
@@ -694,6 +742,15 @@ fn build_discovery_endpoints(cfg: &VaelspireBootstrapConfig) -> BTreeMap<&'stati
         join_route_path(&api_prefix, "/account/export"),
     );
     endpoints.insert("gdpr_erase", join_route_path(&api_prefix, "/account/erase"));
+    endpoints.insert("profile", join_route_path(&api_prefix, "/account/profile"));
+    endpoints.insert(
+        "profile_policy",
+        join_route_path(&api_prefix, "/admin/profile-policy"),
+    );
+    endpoints.insert(
+        "forensics_lookup",
+        join_route_path(&api_prefix, "/admin/forensics/lookup"),
+    );
     endpoints.insert("sign_up", join_route_path(&auth_prefix, "/sign-up"));
     endpoints.insert("sign_in", join_route_path(&auth_prefix, "/sign-in"));
     endpoints.insert("sign_out", join_route_path(&auth_prefix, "/sign-out"));

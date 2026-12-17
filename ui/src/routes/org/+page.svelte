@@ -13,6 +13,7 @@
 		deleteSamlCert,
 		deleteSamlSp,
 		generateSamlCert,
+		getAdminProfilePolicy,
 		getOrgPolicy,
 		importSamlCert,
 		listOrgDomains,
@@ -20,6 +21,7 @@
 		listSamlCerts,
 		listSamlSps,
 		testOrgIdp,
+		updateAdminProfilePolicy,
 		updateOrgIdp,
 		updateOrgPolicy,
 		verifyOrgDomain,
@@ -28,7 +30,8 @@
 		type OrgIdp,
 		type OrgPolicy,
 		type SamlCertInfo,
-		type SamlServiceProvider
+		type SamlServiceProvider,
+		type TenantProfilePolicy
 	} from '$lib/api';
 	import { Alert, AlertDescription, AlertTitle } from '$lib/components/ui/alert/index.js';
 	import { Badge } from '$lib/components/ui/badge/index.js';
@@ -62,6 +65,18 @@
 		session_idle_secs: 86400,
 		session_absolute_secs: 604800,
 		break_glass_enabled: true
+	});
+	let profilePolicy = $state<TenantProfilePolicy>({
+		require_name: false,
+		require_dob: false,
+		require_phone: false,
+		require_address: false,
+		require_country: false,
+		require_pseudonym: false,
+		allow_pseudonym_login: true,
+		allow_gravatar: true,
+		inactivity_disable_days: 0,
+		default_delete_mode: 'soft'
 	});
 	let domains = $state<OrgDomain[]>([]);
 	let idps = $state<OrgIdp[]>([]);
@@ -500,10 +515,16 @@
 		confirmDeleteCertId = null;
 		confirmDeleteSpId = null;
 		try {
-			const [p, d, i] = await Promise.all([getOrgPolicy(), listOrgDomains(), listOrgIdps()]);
+			const [p, d, i, pp] = await Promise.all([
+				getOrgPolicy(),
+				listOrgDomains(),
+				listOrgIdps(),
+				getAdminProfilePolicy().catch(() => null)
+			]);
 			policy = p;
 			domains = d;
 			idps = i;
+			if (pp) profilePolicy = pp;
 			try {
 				const [certsRes, spsRes] = await Promise.all([listSamlCerts(), listSamlSps()]);
 				samlCerts = certsRes.certificates ?? [];
@@ -556,6 +577,32 @@
 			notice = 'Organization policy saved.';
 		} catch (err) {
 			error = err instanceof Error ? err.message : 'Failed to save policy';
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function saveProfilePolicy(e: SubmitEvent) {
+		e.preventDefault();
+		busy = true;
+		error = null;
+		notice = null;
+		try {
+			profilePolicy = await updateAdminProfilePolicy({
+				require_name: profilePolicy.require_name,
+				require_dob: profilePolicy.require_dob,
+				require_phone: profilePolicy.require_phone,
+				require_address: profilePolicy.require_address,
+				require_country: profilePolicy.require_country,
+				require_pseudonym: profilePolicy.require_pseudonym,
+				allow_pseudonym_login: profilePolicy.allow_pseudonym_login,
+				allow_gravatar: profilePolicy.allow_gravatar,
+				inactivity_disable_days: Number(profilePolicy.inactivity_disable_days) || 0,
+				default_delete_mode: profilePolicy.default_delete_mode === 'hard' ? 'hard' : 'soft'
+			});
+			notice = 'Profile & lifecycle policy saved.';
+		} catch (err) {
+			error = err instanceof Error ? err.message : 'Failed to save profile policy';
 		} finally {
 			busy = false;
 		}
@@ -1004,6 +1051,82 @@
 					</div>
 					<div class="flex justify-end md:col-span-2">
 						<Button type="submit" disabled={busy}>Save Policy</Button>
+					</div>
+				</form>
+			</CardContent>
+		</Card>
+
+		<Card>
+			<CardHeader>
+				<CardTitle>Profile, Alias &amp; Lifecycle Policy</CardTitle>
+				<CardDescription>
+					Configure required user attributes, pseudonym sign-in, Gravatar, and inactivity
+					auto-disablement.
+				</CardDescription>
+			</CardHeader>
+			<CardContent>
+				<form onsubmit={saveProfilePolicy} class="grid gap-4 md:grid-cols-2">
+					<div class="flex flex-wrap gap-4 text-xs md:col-span-2">
+						<div class="flex items-center gap-2">
+							<Checkbox id="pp-req-name" bind:checked={profilePolicy.require_name} />
+							<Label for="pp-req-name" class="cursor-pointer font-normal">
+								Require first &amp; last name
+							</Label>
+						</div>
+						<div class="flex items-center gap-2">
+							<Checkbox id="pp-req-dob" bind:checked={profilePolicy.require_dob} />
+							<Label for="pp-req-dob" class="cursor-pointer font-normal">
+								Require date of birth
+							</Label>
+						</div>
+						<div class="flex items-center gap-2">
+							<Checkbox id="pp-req-phone" bind:checked={profilePolicy.require_phone} />
+							<Label for="pp-req-phone" class="cursor-pointer font-normal">Require phone</Label>
+						</div>
+						<div class="flex items-center gap-2">
+							<Checkbox id="pp-req-addr" bind:checked={profilePolicy.require_address} />
+							<Label for="pp-req-addr" class="cursor-pointer font-normal">Require address</Label>
+						</div>
+						<div class="flex items-center gap-2">
+							<Checkbox id="pp-req-country" bind:checked={profilePolicy.require_country} />
+							<Label for="pp-req-country" class="cursor-pointer font-normal">Require country</Label>
+						</div>
+						<div class="flex items-center gap-2">
+							<Checkbox id="pp-req-pseudo" bind:checked={profilePolicy.require_pseudonym} />
+							<Label for="pp-req-pseudo" class="cursor-pointer font-normal">
+								Require pseudonym
+							</Label>
+						</div>
+						<div class="flex items-center gap-2">
+							<Checkbox id="pp-allow-pseudo" bind:checked={profilePolicy.allow_pseudonym_login} />
+							<Label for="pp-allow-pseudo" class="cursor-pointer font-normal">
+								Allow pseudonym login
+							</Label>
+						</div>
+						<div class="flex items-center gap-2">
+							<Checkbox id="pp-allow-grav" bind:checked={profilePolicy.allow_gravatar} />
+							<Label for="pp-allow-grav" class="cursor-pointer font-normal">Allow Gravatar</Label>
+						</div>
+					</div>
+					<div class="space-y-1.5">
+						<Label for="pp-inactivity">Inactivity Disablement (days, 0 = off)</Label>
+						<Input
+							id="pp-inactivity"
+							type="number"
+							min={0}
+							max={3650}
+							bind:value={profilePolicy.inactivity_disable_days}
+						/>
+					</div>
+					<div class="space-y-1.5">
+						<Label for="pp-del-mode">Default Admin Delete Mode</Label>
+						<NativeSelect id="pp-del-mode" bind:value={profilePolicy.default_delete_mode}>
+							<option value="soft">Soft delete (reversible + forensic hashes)</option>
+							<option value="hard">Hard delete (GDPR forget + forensic hashes)</option>
+						</NativeSelect>
+					</div>
+					<div class="flex justify-end md:col-span-2">
+						<Button type="submit" disabled={busy}>Save Profile Policy</Button>
 					</div>
 				</form>
 			</CardContent>
