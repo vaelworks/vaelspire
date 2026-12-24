@@ -1,0 +1,113 @@
+namespace vaelspire.core
+
+@derive(Eq, Show)
+pub struct OrgBranding {
+    pub tenant_id: str
+    pub display_name: str = "Vaelspire"
+    pub logo_url: str = ""
+    pub favicon_url: str = ""
+    pub primary_color: str = "#dc2626"
+    pub accent_color: str = "#f59e0b"
+    pub login_title: str = "Sign in to Vaelspire"
+    pub login_subtitle: str = ""
+    pub custom_css: str = ""
+    pub updated_at: u64 = 0u64
+}
+
+pub fn sanitize_custom_css(css: str) -> str fails { CoreError } {
+    let lower = ascii_lower(css.clone())
+    if lower.contains("@import") || lower.contains("javascript:") || lower.contains("expression(") || lower.contains("url(") {
+        fail .InvalidInput("custom_css contains disallowed directive")
+    }
+    if css.len() > 16_384u64 {
+        fail .InvalidInput("custom_css exceeds 16KB limit")
+    }
+    css.clone()
+}
+
+pub fn get_branding(tenant_id: str) -> OrgBranding needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let sql = "SELECT display_name, logo_url, favicon_url, primary_color, accent_color, login_title, login_subtitle, custom_css, updated_at FROM ${qi(d, "vs_org_branding")?} WHERE tenant_id = ${ph(d, 1u64)}"
+    let rows = db_query(sql, [vtext(tenant_id.clone())])?
+    if rows.is_empty() {
+        return OrgBranding { tenant_id: tenant_id.clone() }
+    }
+    let row = rows[0u64].clone()
+    OrgBranding {
+        tenant_id: tenant_id.clone(),
+        display_name: rt(row.clone(), "display_name")?,
+        logo_url: rt(row.clone(), "logo_url")?,
+        favicon_url: rt(row.clone(), "favicon_url")?,
+        primary_color: rt(row.clone(), "primary_color")?,
+        accent_color: rt(row.clone(), "accent_color")?,
+        login_title: rt(row.clone(), "login_title")?,
+        login_subtitle: rt(row.clone(), "login_subtitle")?,
+        custom_css: rt(row.clone(), "custom_css")?,
+        updated_at: ru(row, "updated_at")?,
+    }
+}
+
+pub fn update_branding(b: OrgBranding, now: u64) -> OrgBranding needs { neotales.db.Db } fails { CoreError } {
+    let clean_css = sanitize_custom_css(b.custom_css.clone())?
+    let d = dialect()
+    let del_sql = "DELETE FROM ${qi(d, "vs_org_branding")?} WHERE tenant_id = ${ph(d, 1u64)}"
+    db_exec(del_sql, [vtext(b.tenant_id.clone())])?
+    let ins_sql = "INSERT INTO ${qi(d, "vs_org_branding")?} (tenant_id, display_name, logo_url, favicon_url, primary_color, accent_color, login_title, login_subtitle, custom_css, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)}, ${ph(d, 8u64)}, ${ph(d, 9u64)}, ${ph(d, 10u64)})"
+    db_exec(ins_sql, [
+        vtext(b.tenant_id.clone()),
+        vtext(b.display_name.clone()),
+        vtext(b.logo_url.clone()),
+        vtext(b.favicon_url.clone()),
+        vtext(b.primary_color.clone()),
+        vtext(b.accent_color.clone()),
+        vtext(b.login_title.clone()),
+        vtext(b.login_subtitle.clone()),
+        vtext(clean_css.clone()),
+        vbig(now),
+    ])?
+    OrgBranding {
+        tenant_id: b.tenant_id.clone(),
+        display_name: b.display_name.clone(),
+        logo_url: b.logo_url.clone(),
+        favicon_url: b.favicon_url.clone(),
+        primary_color: b.primary_color.clone(),
+        accent_color: b.accent_color.clone(),
+        login_title: b.login_title.clone(),
+        login_subtitle: b.login_subtitle.clone(),
+        custom_css: clean_css,
+        updated_at: now,
+    }
+}
+
+pub fn reset_branding(tenant_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let sql = "DELETE FROM ${qi(d, "vs_org_branding")?} WHERE tenant_id = ${ph(d, 1u64)}"
+    db_exec(sql, [vtext(tenant_id)])?
+}
+
+pub fn OrgBranding.to_json(b: OrgBranding) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"tenant_id\":")
+    std.json.push_str(mut out, b.tenant_id.clone())
+    out.push_str(",\"display_name\":")
+    std.json.push_str(mut out, b.display_name.clone())
+    out.push_str(",\"logo_url\":")
+    std.json.push_str(mut out, b.logo_url.clone())
+    out.push_str(",\"favicon_url\":")
+    std.json.push_str(mut out, b.favicon_url.clone())
+    out.push_str(",\"primary_color\":")
+    std.json.push_str(mut out, b.primary_color.clone())
+    out.push_str(",\"accent_color\":")
+    std.json.push_str(mut out, b.accent_color.clone())
+    out.push_str(",\"login_title\":")
+    std.json.push_str(mut out, b.login_title.clone())
+    out.push_str(",\"login_subtitle\":")
+    std.json.push_str(mut out, b.login_subtitle.clone())
+    out.push_str(",\"custom_css\":")
+    std.json.push_str(mut out, b.custom_css.clone())
+    out.push_str(",\"updated_at\":")
+    out.push_u64(b.updated_at)
+    out.push_str("}")
+    try { out.to_str()? } catch { _ => "{}" }
+}

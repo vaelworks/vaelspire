@@ -1,0 +1,475 @@
+namespace vaelspire.core
+
+@derive(Copy, Eq, Show)
+pub enum UiMode {
+    Embedded
+    External
+    ApiOnly
+}
+
+pub fn UiMode.as_str(m: UiMode) -> str {
+    match m {
+        .Embedded => "embedded",
+        .External => "external",
+        .ApiOnly => "api-only",
+    }
+}
+
+pub fn UiMode.parse(raw: str) -> Option<UiMode> {
+    let s = ascii_lower(raw.trim())
+    if s == "embedded" {
+        return .Some(.Embedded)
+    }
+    if s == "external" {
+        return .Some(.External)
+    }
+    if s == "api-only" || s == "api_only" || s == "apionly" {
+        return .Some(.ApiOnly)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum IpSource {
+    Direct
+    XForwardedFor
+    CfConnectingIp
+    Forwarded
+}
+
+pub fn IpSource.as_str(s: IpSource) -> str {
+    match s {
+        .Direct => "direct",
+        .XForwardedFor => "x-forwarded-for",
+        .CfConnectingIp => "cf-connecting-ip",
+        .Forwarded => "forwarded",
+    }
+}
+
+pub fn IpSource.parse(raw: str) -> Option<IpSource> {
+    let s = ascii_lower(raw.trim())
+    if s == "direct" {
+        return .Some(.Direct)
+    }
+    if s == "x-forwarded-for" || s == "x_forwarded_for" || s == "xff" {
+        return .Some(.XForwardedFor)
+    }
+    if s == "cf-connecting-ip" || s == "cf_connecting_ip" {
+        return .Some(.CfConnectingIp)
+    }
+    if s == "forwarded" {
+        return .Some(.Forwarded)
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SigningAlg {
+    Es384
+    Es256
+    EdDsa
+}
+
+pub fn SigningAlg.as_str(a: SigningAlg) -> str {
+    match a {
+        .Es384 => "ES384",
+        .Es256 => "ES256",
+        .EdDsa => "EdDSA",
+    }
+}
+
+pub fn SigningAlg.parse(raw: str) -> Option<SigningAlg> {
+    let s = ascii_upper(raw.trim())
+    if s == "ES384" {
+        return .Some(.Es384)
+    }
+    if s == "ES256" {
+        return .Some(.Es256)
+    }
+    if s == "EDDSA" || s == "ED25519" {
+        return .Some(.EdDsa)
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct RouteEntry {
+    pub group: str
+    pub method: str
+    pub path: str
+    pub description: str
+}
+
+@derive(Eq, Show)
+pub struct RouteConfig {
+    pub auth_prefix: str = ""
+    pub oidc_prefix: str = ""
+    pub api_prefix: str = ""
+    pub ui_prefix: str = "/ui"
+    pub ui_mode: UiMode = .Embedded
+}
+
+pub fn normalize_prefix(raw: str) -> str {
+    let trimmed = raw.trim()
+    let start = 0u64
+    let end = trimmed.len()
+    while start < end && trimmed.byte(start) == '/' {
+        start = start + 1u64
+    }
+    while end > start && trimmed.byte(end - 1u64) == '/' {
+        end = end - 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    "/${trimmed[start..end]}"
+}
+
+pub fn join_route_path(prefix: str, path: str) -> str {
+    let norm = normalize_prefix(prefix)
+    let start = 0u64
+    while start < path.len() && path.byte(start) == '/' {
+        start = start + 1u64
+    }
+    let rel: str = if start < path.len() { "${path[start..path.len()]}" } else { "" }
+    if norm.is_empty() {
+        return "/${rel}"
+    }
+    if rel.is_empty() {
+        return norm
+    }
+    "${norm}/${rel}"
+}
+
+pub fn RouteConfig.default() -> RouteConfig {
+    RouteConfig {}
+}
+
+pub fn RouteConfig.effective_ui_prefix(rc: RouteConfig) -> str {
+    let norm = normalize_prefix(rc.ui_prefix.clone())
+    if norm.is_empty() { "/ui" } else { norm }
+}
+
+pub fn RouteConfig.describe_routes(
+    rc: RouteConfig,
+    enable_api_keys: bool,
+    enable_roles: bool,
+    enable_oidc: bool,
+    enable_saml: bool,
+    enable_scim: bool,
+    enable_gdpr: bool,
+) -> Vec<RouteEntry> {
+    let out: Vec<RouteEntry> = []
+    let auth = normalize_prefix(rc.auth_prefix.clone())
+    let oidc = normalize_prefix(rc.oidc_prefix.clone())
+    let api = normalize_prefix(rc.api_prefix.clone())
+    let ui = rc.effective_ui_prefix()
+
+    out.push(RouteEntry { group: "auth", method: "POST", path: join_route_path(auth.clone(), "/sign-up"), description: "Create password identity and membership" })
+    out.push(RouteEntry { group: "auth", method: "POST", path: join_route_path(auth.clone(), "/sign-in"), description: "Authenticate and issue session cookie" })
+    out.push(RouteEntry { group: "auth", method: "POST", path: join_route_path(auth.clone(), "/sign-out"), description: "Revoke current session" })
+    out.push(RouteEntry { group: "auth", method: "GET", path: join_route_path(auth.clone(), "/session"), description: "Inspect active session and mint CSRF cookie" })
+    out.push(RouteEntry { group: "auth", method: "GET", path: join_route_path(auth.clone(), "/sessions"), description: "List user sessions" })
+    out.push(RouteEntry { group: "auth", method: "DELETE", path: join_route_path(auth.clone(), "/sessions/{session_id}"), description: "Revoke specific session" })
+    out.push(RouteEntry { group: "auth", method: "POST", path: join_route_path(auth.clone(), "/password/change"), description: "Rotate password" })
+    out.push(RouteEntry { group: "auth", method: "DELETE", path: join_route_path(auth.clone(), "/user"), description: "Delete authenticated account" })
+
+    if enable_api_keys {
+        out.push(RouteEntry { group: "auth", method: "GET", path: join_route_path(auth.clone(), "/api-keys"), description: "List API key metadata" })
+        out.push(RouteEntry { group: "auth", method: "POST", path: join_route_path(auth.clone(), "/api-keys"), description: "Issue API key" })
+        out.push(RouteEntry { group: "auth", method: "GET", path: join_route_path(auth.clone(), "/api-keys/verify"), description: "Verify API key" })
+        out.push(RouteEntry { group: "auth", method: "DELETE", path: join_route_path(auth.clone(), "/api-keys/{key_id}"), description: "Revoke API key" })
+    }
+
+    if enable_oidc {
+        out.push(RouteEntry { group: "oidc", method: "GET", path: join_route_path(oidc.clone(), "/.well-known/openid-configuration"), description: "OIDC 1.0 discovery metadata" })
+        out.push(RouteEntry { group: "oidc", method: "GET", path: join_route_path(oidc.clone(), "/.well-known/oauth-authorization-server"), description: "OAuth 2.0 server metadata" })
+        out.push(RouteEntry { group: "oidc", method: "GET", path: join_route_path(oidc.clone(), "/.well-known/oauth-protected-resource"), description: "RFC 9728 protected resource metadata" })
+        out.push(RouteEntry { group: "oidc", method: "GET", path: join_route_path(oidc.clone(), "/.well-known/jwks.json"), description: "JSON Web Key Set" })
+        out.push(RouteEntry { group: "oidc", method: "GET", path: join_route_path(oidc.clone(), "/oauth2/authorize"), description: "OAuth2/OIDC authorization endpoint" })
+        out.push(RouteEntry { group: "oidc", method: "POST", path: join_route_path(oidc.clone(), "/oauth2/authorize"), description: "OAuth2/OIDC authorization consent submit" })
+        out.push(RouteEntry { group: "oidc", method: "POST", path: join_route_path(oidc.clone(), "/oauth2/par"), description: "RFC 9126 Pushed Authorization Request" })
+        out.push(RouteEntry { group: "oidc", method: "POST", path: join_route_path(oidc.clone(), "/oauth2/device_authorization"), description: "RFC 8628 Device Authorization" })
+        out.push(RouteEntry { group: "oidc", method: "POST", path: join_route_path(oidc.clone(), "/oauth2/token"), description: "OAuth2 token endpoint" })
+        out.push(RouteEntry { group: "oidc", method: "GET", path: join_route_path(oidc.clone(), "/oauth2/userinfo"), description: "OIDC UserInfo endpoint" })
+        out.push(RouteEntry { group: "oidc", method: "POST", path: join_route_path(oidc.clone(), "/oauth2/introspect"), description: "RFC 7662 token introspection" })
+        out.push(RouteEntry { group: "oidc", method: "POST", path: join_route_path(oidc.clone(), "/oauth2/revoke"), description: "RFC 7009 token revocation" })
+        out.push(RouteEntry { group: "oidc", method: "POST", path: join_route_path(oidc.clone(), "/oauth2/logout"), description: "OIDC backchannel logout" })
+        out.push(RouteEntry { group: "oidc", method: "POST", path: join_route_path(oidc.clone(), "/oauth2/register"), description: "RFC 7591 Dynamic Client Registration" })
+    }
+
+    out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/healthz"), description: "Liveness probe" })
+    out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/health"), description: "Health metadata" })
+    out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/ready"), description: "Database readiness probe" })
+    out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/metrics"), description: "Prometheus metrics" })
+    out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/.well-known/vaelspire"), description: "Vaelspire service discovery" })
+    out.push(RouteEntry { group: "platform", method: "ANY", path: join_route_path(api.clone(), "/forward-auth"), description: "Reverse proxy forward-auth endpoint" })
+
+    if enable_roles {
+        out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/admin/rbac/roles"), description: "List RBAC roles" })
+        out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/admin/rbac/permissions"), description: "List RBAC permissions" })
+        out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/admin/rbac/groups"), description: "List RBAC groups" })
+    }
+
+    if enable_saml {
+        out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/saml/metadata"), description: "SAML 2.0 IdP metadata XML" })
+        out.push(RouteEntry { group: "platform", method: "POST", path: join_route_path(api.clone(), "/saml/sso"), description: "SAML 2.0 SSO endpoint" })
+    }
+
+    if enable_scim {
+        out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/scim/v2/ServiceProviderConfig"), description: "SCIM 2.0 ServiceProviderConfig" })
+        out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/scim/v2/Users"), description: "SCIM 2.0 Users" })
+        out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/scim/v2/Groups"), description: "SCIM 2.0 Groups" })
+    }
+
+    if enable_gdpr {
+        out.push(RouteEntry { group: "platform", method: "GET", path: join_route_path(api.clone(), "/account/export"), description: "GDPR Article 20 account export" })
+        out.push(RouteEntry { group: "platform", method: "DELETE", path: join_route_path(api.clone(), "/account/erase"), description: "GDPR Article 17 account erasure" })
+    }
+
+    if rc.ui_mode == .Embedded {
+        out.push(RouteEntry { group: "ui", method: "GET", path: "${ui}/", description: "Obsidian Forge console UI" })
+        out.push(RouteEntry { group: "ui", method: "GET", path: "${ui}/{*path}", description: "Obsidian Forge static assets" })
+    }
+
+    out
+}
+
+pub struct VaelspireConfig {
+    pub bind: str = "127.0.0.1:8080"
+    pub issuer_url: str = "http://127.0.0.1:8080"
+    pub database_url: str = "sqlite://:memory:"
+    pub default_tenant: str = "default"
+    pub app_key: str = ""
+    pub digest_key: Vec<u8> = []
+    pub mfa_key: Vec<u8> = []
+    pub mfa_key_id: str = "mfa-v1"
+    pub csrf_secret: str = ""
+    pub cookie_secret: str = ""
+    pub cookie_secure: bool = true
+    pub cookie_domain: Option<str> = .None
+    pub forward_auth_login_url: Option<str> = .None
+    pub ip_source: IpSource = .Direct
+    pub trusted_proxies: Vec<str> = []
+    pub pii_log_mode: neotales.auth.PiiLogMode = .Masked
+    pub audit_ip_mode: neotales.auth.AuditIpMode = .Truncated
+    pub session_sliding: bool = true
+    pub session_idle_secs: u64 = 86_400u64
+    pub session_max_lifetime_secs: Option<u64> = .Some(604_800u64)
+    pub rp_id: Option<str> = .None
+    pub rp_origin: Option<str> = .None
+    pub oidc_signing_alg: SigningAlg = .Es384
+    pub saml_signing_alg: SigningAlg = .Es384
+    pub routes: RouteConfig = RouteConfig {}
+    pub enable_api_keys: bool = true
+    pub enable_roles: bool = true
+    pub enable_oidc: bool = true
+    pub enable_saml: bool = true
+    pub enable_scim: bool = true
+    pub enable_gdpr: bool = true
+    pub enable_org_portal: bool = true
+    pub enable_proxy_apps: bool = true
+    pub enable_bots: bool = true
+    pub enable_dcr: bool = false
+    pub dcr_initial_access_token: Option<str> = .None
+    pub dcr_client_ttl_secs: u64 = 86_400u64
+    pub require_dpop_nonce: bool = false
+    pub rate_limit_enabled: bool = true
+    pub rate_limit_auth_per_min: u32 = 60u32
+    pub rate_limit_token_per_min: u32 = 120u32
+    pub rate_limit_forward_auth_per_min: u32 = 600u32
+    pub rate_limit_dcr_per_min: u32 = 10u32
+    pub rate_limit_bot_per_min: u32 = 120u32
+    pub cleanup_interval_secs: u64 = 300u64
+    pub ui_dir: str = "ui/build"
+    pub expose_proof_tokens: bool = false
+    pub fast_passwords_for_tests: bool = false
+    pub alert_webhook_url: Option<str> = .None
+    pub alert_webhook_secret: Option<str> = .None
+    pub alert_slack_url: Option<str> = .None
+    pub alert_discord_url: Option<str> = .None
+    pub alert_ntfy_url: Option<str> = .None
+    pub alert_min_severity: str = "warn"
+}
+
+pub fn VaelspireConfig.for_testing() -> VaelspireConfig {
+    let dk = derive_32_bytes("vaelspire-test-digest-key-v1")
+    let mk = derive_32_bytes("vaelspire-test-mfa-key-v1")
+    VaelspireConfig {
+        bind: "127.0.0.1:0",
+        issuer_url: "http://127.0.0.1:8080",
+        database_url: "sqlite://:memory:",
+        default_tenant: "default",
+        app_key: "vaelspire-test-app-key-32-bytes!",
+        digest_key: dk,
+        mfa_key: mk,
+        csrf_secret: "vaelspire-test-csrf-secret",
+        cookie_secret: "vaelspire-test-cookie-secret",
+        cookie_secure: false,
+        rate_limit_enabled: false,
+        expose_proof_tokens: true,
+        fast_passwords_for_tests: true,
+    }
+}
+
+pub fn VaelspireConfig.sqlite_path(cfg: VaelspireConfig) -> str {
+    let u = cfg.database_url.trim()
+    if u == "sqlite://:memory:" || u == ":memory:" || u.is_empty() {
+        return ":memory:"
+    }
+    if u.starts_with("sqlite://") {
+        return "${u[9u64..u.len()]}"
+    }
+    if u.starts_with("sqlite:") {
+        return "${u[7u64..u.len()]}"
+    }
+    u
+}
+
+pub fn VaelspireConfig.effective_oidc_issuer(cfg: VaelspireConfig) -> str {
+    let base = strip_trailing_slash(cfg.issuer_url.clone())
+    let p = normalize_prefix(cfg.routes.oidc_prefix.clone())
+    if p.is_empty() { base } else { "${base}${p}" }
+}
+
+pub fn VaelspireConfig.dump_redacted_json(cfg: VaelspireConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    b.push_str("\"bind\":")
+    std.json.push_str(mut b, cfg.bind.clone())
+    b.push_str(",\"issuer_url\":")
+    std.json.push_str(mut b, cfg.issuer_url.clone())
+    b.push_str(",\"database_url\":")
+    std.json.push_str(mut b, redact_db_url(cfg.database_url.clone()))
+    b.push_str(",\"default_tenant\":")
+    std.json.push_str(mut b, cfg.default_tenant.clone())
+    b.push_str(",\"app_key\":\"[REDACTED]\"")
+    b.push_str(",\"digest_key\":\"[REDACTED]\"")
+    b.push_str(",\"mfa_key\":\"[REDACTED]\"")
+    b.push_str(",\"cookie_secure\":")
+    b.push_str(if cfg.cookie_secure { "true" } else { "false" })
+    b.push_str(",\"ip_source\":")
+    std.json.push_str(mut b, cfg.ip_source.as_str())
+    b.push_str(",\"oidc_signing_alg\":")
+    std.json.push_str(mut b, cfg.oidc_signing_alg.as_str())
+    b.push_str(",\"saml_signing_alg\":")
+    std.json.push_str(mut b, cfg.saml_signing_alg.as_str())
+    b.push_str(",\"ui_mode\":")
+    std.json.push_str(mut b, cfg.routes.ui_mode.as_str())
+    b.push_str(",\"auth_prefix\":")
+    std.json.push_str(mut b, normalize_prefix(cfg.routes.auth_prefix.clone()))
+    b.push_str(",\"oidc_prefix\":")
+    std.json.push_str(mut b, normalize_prefix(cfg.routes.oidc_prefix.clone()))
+    b.push_str(",\"api_prefix\":")
+    std.json.push_str(mut b, normalize_prefix(cfg.routes.api_prefix.clone()))
+    b.push_str(",\"ui_prefix\":")
+    std.json.push_str(mut b, cfg.routes.effective_ui_prefix())
+    b.push_str("}")
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+pub fn derive_32_bytes(seed: str) -> Vec<u8> {
+    let h = std.hash.blake3(std.bytes.of_str(seed).view_of())
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < 32u64 {
+        out.push(h[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn strip_trailing_slash(raw: str) -> str {
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == '/' {
+        end = end - 1u64
+    }
+    "${raw[0u64..end]}"
+}
+
+pub fn redact_db_url(raw: str) -> str {
+    let scheme_idx = try { raw.find("://")? } catch { _ => return raw.clone() }
+    let after = scheme_idx + 3u64
+    let at_idx = try { raw.find_from("@", after)? } catch { _ => return raw.clone() }
+    "${raw[0u64..after]}[REDACTED]${raw[at_idx..raw.len()]}"
+}
+
+priv fn env_or_map(env_map: Map<str, str>, k: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(k.clone()) {
+        .Some(v) => if !v.is_empty() { return .Some(v) },
+        .None => {}
+    }
+    env_map.lookup(k)
+}
+
+pub fn load_config_from_env(dotenv_path: Option<str>) -> VaelspireConfig needs { std.sys.Env, std.sys.Fs } {
+    let cfg = VaelspireConfig {}
+    let env_map: Map<str, str> = Map.new()
+
+    match dotenv_path {
+        .Some(path) => {
+            let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+            if exists {
+                let text = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+                let parsed = neotales.dotenv.parse(text)
+                let entries = parsed.entries()
+                for entry in entries.view_of() {
+                    env_map.insert(entry.0.clone(), entry.1.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+
+    if env_or_map(env_map.clone(), "VAELSPIRE_BIND") is .Some(v) { cfg.bind = v }
+    if env_or_map(env_map.clone(), "VAELSPIRE_ISSUER_URL") is .Some(v) { cfg.issuer_url = v }
+    if env_or_map(env_map.clone(), "DATABASE_URL") is .Some(v) { cfg.database_url = v }
+    if env_or_map(env_map.clone(), "VAELSPIRE_DATABASE_URL") is .Some(v) { cfg.database_url = v }
+    if env_or_map(env_map.clone(), "VAELSPIRE_TENANT") is .Some(v) { cfg.default_tenant = v }
+    if env_or_map(env_map.clone(), "VAELSPIRE_AUTH_PREFIX") is .Some(v) { cfg.routes.auth_prefix = normalize_prefix(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_OIDC_PREFIX") is .Some(v) { cfg.routes.oidc_prefix = normalize_prefix(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_API_PREFIX") is .Some(v) { cfg.routes.api_prefix = normalize_prefix(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_UI_PREFIX") is .Some(v) { cfg.routes.ui_prefix = normalize_prefix(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_UI_MODE") is .Some(v) {
+        if UiMode.parse(v) is .Some(m) { cfg.routes.ui_mode = m }
+    }
+    if env_or_map(env_map.clone(), "VAELSPIRE_INSECURE_HTTP") is .Some(v) {
+        if v == "1" || v == "true" { cfg.cookie_secure = false }
+    }
+    if env_or_map(env_map.clone(), "VAELSPIRE_COOKIE_DOMAIN") is .Some(v) { cfg.cookie_domain = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_FORWARD_AUTH_LOGIN_URL") is .Some(v) { cfg.forward_auth_login_url = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_IP_SOURCE") is .Some(v) {
+        if IpSource.parse(v) is .Some(src) { cfg.ip_source = src }
+    }
+    if env_or_map(env_map.clone(), "VAELSPIRE_RP_ID") is .Some(v) { cfg.rp_id = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_RP_ORIGIN") is .Some(v) { cfg.rp_origin = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_OIDC_SIGNING_ALG") is .Some(v) {
+        if SigningAlg.parse(v) is .Some(a) { cfg.oidc_signing_alg = a }
+    }
+    if env_or_map(env_map.clone(), "VAELSPIRE_SAML_SIGNING_ALG") is .Some(v) {
+        if SigningAlg.parse(v) is .Some(a) { cfg.saml_signing_alg = a }
+    }
+    if env_or_map(env_map.clone(), "VAELSPIRE_ENABLE_DCR") is .Some(v) {
+        if v == "1" || v == "true" { cfg.enable_dcr = true }
+    }
+    if env_or_map(env_map.clone(), "VAELSPIRE_DCR_INITIAL_ACCESS_TOKEN") is .Some(v) { cfg.dcr_initial_access_token = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_REQUIRE_DPOP_NONCE") is .Some(v) {
+        if v == "1" || v == "true" { cfg.require_dpop_nonce = true }
+    }
+    if env_or_map(env_map.clone(), "VAELSPIRE_ALERT_WEBHOOK_URL") is .Some(v) { cfg.alert_webhook_url = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_ALERT_WEBHOOK_SECRET") is .Some(v) { cfg.alert_webhook_secret = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_ALERT_SLACK_URL") is .Some(v) { cfg.alert_slack_url = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_ALERT_DISCORD_URL") is .Some(v) { cfg.alert_discord_url = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_ALERT_NTFY_URL") is .Some(v) { cfg.alert_ntfy_url = .Some(v) }
+    if env_or_map(env_map.clone(), "VAELSPIRE_ALERT_MIN_SEVERITY") is .Some(v) { cfg.alert_min_severity = v }
+
+    let app_key = env_or_map(env_map.clone(), "APP_KEY") ?? "vaelspire-dev-app-key-change-me"
+    cfg.app_key = app_key.clone()
+    let digest_raw = env_or_map(env_map.clone(), "VAELSPIRE_DIGEST_KEY") ?? app_key.clone()
+    cfg.digest_key = derive_32_bytes(digest_raw)
+    let mfa_raw = env_or_map(env_map.clone(), "VAELSPIRE_MFA_KEY") ?? "mfa:${app_key}"
+    cfg.mfa_key = derive_32_bytes(mfa_raw)
+    cfg.csrf_secret = env_or_map(env_map.clone(), "VAELSPIRE_CSRF_SECRET") ?? "csrf:${app_key}"
+    cfg.cookie_secret = env_or_map(env_map, "VAELSPIRE_COOKIE_SECRET") ?? "cookie:${app_key}"
+    cfg
+}

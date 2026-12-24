@@ -1,0 +1,30 @@
+namespace vaelspire.core
+
+pub const MAX_AVATAR_BYTES: u64 = 2_097_152u64
+pub const MAX_ICON_BYTES: u64 = 524_288u64
+
+pub fn detect_image_mime(bytes: [u8]) -> str fails { CoreError } {
+    if bytes.len() >= 8u64 && bytes[0u64] == 0x89u8 && bytes[1u64] == 0x50u8 && bytes[2u64] == 0x4Eu8 && bytes[3u64] == 0x47u8 {
+        return "image/png"
+    }
+    if bytes.len() >= 3u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 && bytes[2u64] == 0xFFu8 {
+        return "image/jpeg"
+    }
+    if bytes.len() >= 12u64 && bytes[0u64] == 0x52u8 && bytes[1u64] == 0x49u8 && bytes[2u64] == 0x46u8 && bytes[3u64] == 0x46u8 && bytes[8u64] == 0x57u8 && bytes[9u64] == 0x45u8 && bytes[10u64] == 0x42u8 && bytes[11u64] == 0x50u8 {
+        return "image/webp"
+    }
+    if bytes.len() >= 4u64 && bytes[0u64] == 0x47u8 && bytes[1u64] == 0x49u8 && bytes[2u64] == 0x46u8 && bytes[3u64] == 0x38u8 {
+        return "image/gif"
+    }
+    fail .InvalidInput("unsupported image format; expected PNG, JPEG, WebP, or GIF")
+}
+
+pub fn validate_image_upload(bytes: [u8], max_bytes: u64) -> str fails { CoreError } {
+    if bytes.is_empty() {
+        fail .InvalidInput("empty image payload")
+    }
+    if bytes.len() > max_bytes {
+        fail .InvalidInput("image payload exceeds size limit")
+    }
+    detect_image_mime(bytes)?
+}

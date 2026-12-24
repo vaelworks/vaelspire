@@ -1,0 +1,39 @@
+namespace vaelspire.core
+
+@derive(Eq, Show)
+pub enum CoreError {
+    Config(str)
+    Db(str)
+    NotFound(str)
+    Conflict(str)
+    InvalidInput(str)
+    Forbidden(str)
+    Crypto(str)
+    Ssrf(str)
+    External(str)
+}
+
+pub fn CoreError.message(e: CoreError) -> str {
+    match e {
+        .Config(m) => m.clone(),
+        .Db(m) => m.clone(),
+        .NotFound(m) => m.clone(),
+        .Conflict(m) => m.clone(),
+        .InvalidInput(m) => m.clone(),
+        .Forbidden(m) => m.clone(),
+        .Crypto(m) => m.clone(),
+        .Ssrf(m) => m.clone(),
+        .External(m) => m.clone(),
+    }
+}
+
+pub fn CoreError.status_code(e: CoreError) -> u16 {
+    match e {
+        .InvalidInput(_) | .Config(_) | .Ssrf(_) => 400u16,
+        .Forbidden(_) => 403u16,
+        .NotFound(_) => 404u16,
+        .Conflict(_) => 409u16,
+        .External(_) => 502u16,
+        .Db(_) | .Crypto(_) => 500u16,
+    }
+}

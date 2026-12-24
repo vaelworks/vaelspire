@@ -1,0 +1,218 @@
+namespace vaelspire.server
+
+priv fn extract_cookie_from_headers(res: http.TestRes, name: str) -> str {
+    let prefix = "${name}="
+    let hdrs = res.headers_all("Set-Cookie")
+    for h in hdrs.view_of() {
+        if h.starts_with(prefix.clone()) {
+            let rest = "${h[prefix.len()..h.len()]}"
+            let semi = try { rest.find(";")? } catch { _ => rest.len() }
+            return "${rest[0u64..semi]}"
+        }
+    }
+    ""
+}
+
+priv fn resp_body_str(res: http.TestRes) -> str {
+    try { std.text.from_utf8_slice(res.body.view_of())? } catch { _ => "" }
+}
+
+test "http health, ready, discovery, metrics, and ui-config" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let client = neotales.web.TestClient.new()?
+
+        let hz = client.call(http.TestReq.get("/healthz"))
+        assert hz.status == 200u16
+        assert resp_body_str(hz).contains("\"status\":\"ok\"")
+
+        let rdy = client.call(http.TestReq.get("/ready"))
+        assert rdy.status == 200u16
+        assert resp_body_str(rdy).contains("\"status\":\"ready\"")
+
+        let disc = client.call(http.TestReq.get("/.well-known/vaelspire"))
+        assert disc.status == 200u16
+        assert resp_body_str(disc).contains("\"service\":\"vaelspire\"")
+
+        let met = client.call(http.TestReq.get("/metrics"))
+        assert met.status == 200u16
+        assert resp_body_str(met).contains("vaelspire_requests_total")
+
+        let uic = client.call(http.TestReq.get("/ui-config.json"))
+        assert uic.status == 200u16
+        assert resp_body_str(uic).contains("\"authPrefix\":\"\"")
+
+        let oidc = client.call(http.TestReq.get("/.well-known/openid-configuration"))
+        assert oidc.status == 200u16
+        assert resp_body_str(oidc).contains("\"jwks_uri\"")
+
+        let jwks = client.call(http.TestReq.get("/.well-known/jwks.json"))
+        assert jwks.status == 200u16
+        assert resp_body_str(jwks).contains("\"keys\"")
+
+        let saml = client.call(http.TestReq.get("/saml/metadata"))
+        assert saml.status == 200u16
+        assert resp_body_str(saml).contains("EntityDescriptor")
+    }
+}
+
+test "http auth lifecycle, api keys, forward-auth, profile, and gdpr" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.forward_auth_login_url = .Some("https://auth.example.com/ui/login")
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let client = neotales.web.TestClient.new()?
+
+        // Unauthenticated forward-auth returns 401 for API and 302 for browser
+        let fa_unauth = client.call(http.TestReq.get("/forward-auth"))
+        assert fa_unauth.status == 401u16
+        let fa_browser = client.call(http.TestReq.get("/forward-auth").header("Accept", "text/html").header("X-Forwarded-Uri", "/app"))
+        assert fa_browser.status == 302u16
+
+        // Sign up
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"ada@example.com\",\"password\":\"CorrectHorseBattery1!\"}"))
+        assert su.status == 201u16
+        let cookie = extract_cookie_from_headers(su, SESSION_COOKIE_NAME)
+        assert !cookie.is_empty()
+
+        // Session check
+        let sess = client.call(http.TestReq.get("/session").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}"))
+        assert sess.status == 200u16
+        assert resp_body_str(sess).contains("\"authenticated\":true")
+
+        // Forward-auth allowed with headers
+        let fa_ok = client.call(http.TestReq.get("/forward-auth").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}"))
+        assert fa_ok.status == 200u16
+        assert (fa_ok.header("X-Vaelspire-Email") ?? "") == "ada@example.com"
+
+        // Create and verify API key
+        let ak = client.call(http.TestReq.post("/api-keys").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}").body_json("{\"name\":\"ci-bot\"}"))
+        assert ak.status == 201u16
+        let ak_body = resp_body_str(ak)
+        let raw_key = json_str_or(ak_body, "api_key", "")
+        assert !raw_key.is_empty()
+
+        let ak_ver = client.call(http.TestReq.get("/api-keys/verify").header("X-API-Key", raw_key.clone()))
+        assert ak_ver.status == 200u16
+        assert resp_body_str(ak_ver).contains("\"valid\":true")
+
+        // Profile update & GDPR export
+        let pup = client.call(http.TestReq.put("/account/profile").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}").body_json("{\"display_name\":\"Ada Lovelace\"}"))
+        assert pup.status == 200u16
+        let exp = client.call(http.TestReq.get("/account/export").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}"))
+        assert exp.status == 200u16
+        assert resp_body_str(exp).contains("Ada Lovelace")
+
+        // Sign out
+        let so = client.call(http.TestReq.post("/sign-out").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}"))
+        assert so.status == 204u16
+        let after = client.call(http.TestReq.get("/session").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}"))
+        assert resp_body_str(after).contains("\"authenticated\":false")
+    }
+}
+
+test "http admin rbac, branding, oidc device flow, scim, and relocated prefixes" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.routes.auth_prefix = "/auth"
+    cfg.routes.oidc_prefix = "/oidc"
+    cfg.routes.api_prefix = "/api"
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let now = 1_700_000_000u64
+        let tid = ensure_default_tenant(cfg.clone(), now)?
+        let eng = build_auth_engine(cfg.clone())
+        let admin = eng.register(tid.clone(), "admin@example.com", "AdminPass12345!", now)?
+        let admin_role = vaelspire.core.create_role(tid.clone(), "", "admin", "Administrator", false, now)?
+        vaelspire.core.assign_role_to_user(tid.clone(), admin.id.clone(), admin_role.id, now)?
+
+        let client = neotales.web.TestClient.new()?
+
+        // Relocated /ui-config.json stays at root
+        let uic = client.call(http.TestReq.get("/ui-config.json"))
+        assert uic.status == 200u16
+        let uic_body = resp_body_str(uic)
+        assert uic_body.contains("\"authPrefix\":\"/auth\"")
+        assert uic_body.contains("\"oidcPrefix\":\"/oidc\"")
+        assert uic_body.contains("\"apiPrefix\":\"/api\"")
+
+        // Sign in at relocated /auth/sign-in
+        let si = client.call(http.TestReq.post("/auth/sign-in").body_json("{\"email\":\"admin@example.com\",\"password\":\"AdminPass12345!\"}"))
+        assert si.status == 200u16
+        let cookie = extract_cookie_from_headers(si, SESSION_COOKIE_NAME)
+
+        // Admin dashboard & branding at /api/...
+        let dash = client.call(http.TestReq.get("/api/admin/dashboard").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}"))
+        assert dash.status == 200u16
+        assert resp_body_str(dash).contains("\"users_total\":1")
+
+        let br_put = client.call(http.TestReq.put("/api/admin/branding").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}").body_json("{\"display_name\":\"Obsidian Corp\"}"))
+        assert br_put.status == 200u16
+        let br_pub = client.call(http.TestReq.get("/api/auth/branding"))
+        assert resp_body_str(br_pub).contains("Obsidian Corp")
+
+        // SCIM token & SCIM Users list
+        let st = client.call(http.TestReq.post("/api/org/portal/scim-tokens").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}").body_json("{\"name\":\"okta\"}"))
+        assert st.status == 201u16
+        let scim_tok = json_str_or(resp_body_str(st), "token", "")
+        let scim_u = client.call(http.TestReq.get("/api/scim/v2/Users").header("Authorization", "Bearer ${scim_tok}"))
+        assert scim_u.status == 200u16
+        assert resp_body_str(scim_u).contains("admin@example.com")
+
+        // OIDC Device Flow at /oidc/...
+        let da = client.call(http.TestReq.post("/oidc/oauth2/device_authorization").body_json("{\"client_id\":\"cli\",\"scope\":\"openid\"}"))
+        assert da.status == 200u16
+        let da_body = resp_body_str(da)
+        let dcode = json_str_or(da_body.clone(), "device_code", "")
+        let ucode = json_str_or(da_body, "user_code", "")
+        let app = client.call(http.TestReq.post("/oidc/oauth2/device/approve").header("Cookie", "${SESSION_COOKIE_NAME}=${cookie}").body_json("{\"user_code\":\"${ucode}\",\"approve\":true}"))
+        assert app.status == 200u16
+        let tok_res = client.call(http.TestReq.post("/oidc/oauth2/token").body_json("{\"grant_type\":\"urn:ietf:params:oauth:grant-type:device_code\",\"device_code\":\"${dcode}\"}"))
+        assert tok_res.status == 200u16
+        let access_tok = json_str_or(resp_body_str(tok_res), "access_token", "")
+        assert !access_tok.is_empty()
+
+        let intro = client.call(http.TestReq.post("/oidc/oauth2/introspect").body_json("{\"token\":\"${access_tok}\"}"))
+        assert intro.status == 200u16
+        assert resp_body_str(intro).contains("\"active\":true")
+    }
+}

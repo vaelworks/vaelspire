@@ -1,0 +1,268 @@
+namespace vaelspire.protocols
+
+@derive(Eq, Show)
+pub struct StoredOidcClient {
+    pub client_id: str
+    pub tenant_id: str
+    pub name: str
+    pub confidential: bool
+    pub secret_digest: str
+    pub redirect_uris_json: str
+    pub allowed_scopes_json: str
+    pub grant_types_json: str
+    pub require_pkce: bool
+    pub backchannel_logout_uri: str
+    pub created_at: u64
+    pub owner_user_id: str = ""
+    pub client_kind: str = "standard"
+    pub suspended: bool = false
+    pub suspended_reason: str = ""
+    pub allow_token_exchange: bool = false
+    pub allow_device_flow: bool = false
+    pub dcr_registered: bool = false
+    pub dcr_expires_at: u64 = 0u64
+}
+
+pub fn derive_oidc_signing_key(digest_key: [u8], alg: vaelspire.core.SigningAlg) -> neotales.auth.oidc.SigningKey fails { vaelspire.core.CoreError } {
+    let seed_a = neotales.auth.token_digest(digest_key, "vaelspire.oidc.key.a", alg.as_str())
+    let seed_b = neotales.auth.token_digest(digest_key, "vaelspire.oidc.key.b", alg.as_str())
+    match alg {
+        .EdDsa => {
+            let arr: [u8; 32] = [
+                seed_a[0u64], seed_a[1u64], seed_a[2u64], seed_a[3u64],
+                seed_a[4u64], seed_a[5u64], seed_a[6u64], seed_a[7u64],
+                seed_a[8u64], seed_a[9u64], seed_a[10u64], seed_a[11u64],
+                seed_a[12u64], seed_a[13u64], seed_a[14u64], seed_a[15u64],
+                seed_a[16u64], seed_a[17u64], seed_a[18u64], seed_a[19u64],
+                seed_a[20u64], seed_a[21u64], seed_a[22u64], seed_a[23u64],
+                seed_a[24u64], seed_a[25u64], seed_a[26u64], seed_a[27u64],
+                seed_a[28u64], seed_a[29u64], seed_a[30u64], seed_a[31u64],
+            ]
+            let k = try { neotales.auth.oidc.SigningKey.ed25519(arr, "")? } catch { _ => fail .Crypto("failed to derive Ed25519 OIDC signing key") }
+            k
+        }
+        .Es256 => {
+            let k = try { neotales.auth.oidc.SigningKey.es256(seed_a.view_of(), "")? } catch { _ => fail .Crypto("failed to derive ES256 OIDC signing key") }
+            k
+        }
+        .Es384 => {
+            let scalar48: Vec<u8> = []
+            let i = 0u64
+            while i < 32u64 {
+                scalar48.push(seed_a[i])
+                i = i + 1u64
+            }
+            let j = 0u64
+            while j < 16u64 {
+                scalar48.push(seed_b[j])
+                j = j + 1u64
+            }
+            // Ensure non-zero and well below P-384 curve order by clearing top byte.
+            scalar48[0u64] = scalar48[0u64] & 0x7Fu8
+            let k = try { neotales.auth.oidc.SigningKey.es384(scalar48.view_of(), "")? } catch { _ => fail .Crypto("failed to derive ES384 OIDC signing key") }
+            k
+        }
+    }
+}
+
+pub fn build_oidc_provider(cfg: vaelspire.core.VaelspireConfig) -> neotales.auth.oidc.OidcProvider fails { vaelspire.core.CoreError } {
+    let sk = derive_oidc_signing_key(cfg.digest_key.view_of(), cfg.oidc_signing_alg)?
+    neotales.auth.oidc.OidcProvider.new(cfg.effective_oidc_issuer(), cfg.digest_key.clone(), sk)
+}
+
+pub fn list_oidc_clients(tenant_id: str) -> Vec<StoredOidcClient> needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT c.client_id, c.tenant_id, c.name, c.confidential, c.secret_digest, c.redirect_uris_json, c.allowed_scopes_json, c.grant_types_json, c.require_pkce, c.backchannel_logout_uri, c.created_at FROM ${vaelspire.core.qi(d, "vs_oidc_client")?} c WHERE c.tenant_id = ${vaelspire.core.ph(d, 1u64)} ORDER BY c.created_at ASC",
+        [vaelspire.core.vtext(tenant_id.clone())],
+    )?
+    let out: Vec<StoredOidcClient> = []
+    for row in rows.view_of() {
+        let cid = vaelspire.core.rt(row.clone(), "client_id")?
+        let meta_rows = try {
+            vaelspire.core.db_query(
+                "SELECT owner_user_id, client_kind, suspended, suspended_reason, allow_token_exchange, allow_device_flow, dcr_registered, dcr_expires_at FROM ${vaelspire.core.qi(d, "vs_oidc_client_meta")?} WHERE client_id = ${vaelspire.core.ph(d, 1u64)}",
+                [vaelspire.core.vtext(cid.clone())],
+            )?
+        } catch { _ => [] }
+        let owner_user_id: str = ""
+        let client_kind: str = "standard"
+        let suspended = false
+        let suspended_reason: str = ""
+        let allow_tx = false
+        let allow_dev = false
+        let dcr_reg = false
+        let dcr_exp = 0u64
+        if !meta_rows.is_empty() {
+            let mr = meta_rows[0u64].clone()
+            owner_user_id = vaelspire.core.rt(mr.clone(), "owner_user_id")?
+            client_kind = vaelspire.core.rt(mr.clone(), "client_kind")?
+            suspended = vaelspire.core.rb(mr.clone(), "suspended")?
+            suspended_reason = vaelspire.core.rt(mr.clone(), "suspended_reason")?
+            allow_tx = vaelspire.core.rb(mr.clone(), "allow_token_exchange")?
+            allow_dev = vaelspire.core.rb(mr.clone(), "allow_device_flow")?
+            dcr_reg = vaelspire.core.rb(mr.clone(), "dcr_registered")?
+            dcr_exp = vaelspire.core.ru(mr, "dcr_expires_at")?
+        }
+        out.push(StoredOidcClient {
+            client_id: cid,
+            tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+            name: vaelspire.core.rt(row.clone(), "name")?,
+            confidential: vaelspire.core.rb(row.clone(), "confidential")?,
+            secret_digest: vaelspire.core.rt(row.clone(), "secret_digest")?,
+            redirect_uris_json: vaelspire.core.rt(row.clone(), "redirect_uris_json")?,
+            allowed_scopes_json: vaelspire.core.rt(row.clone(), "allowed_scopes_json")?,
+            grant_types_json: vaelspire.core.rt(row.clone(), "grant_types_json")?,
+            require_pkce: vaelspire.core.rb(row.clone(), "require_pkce")?,
+            backchannel_logout_uri: vaelspire.core.rt(row.clone(), "backchannel_logout_uri")?,
+            created_at: vaelspire.core.ru(row, "created_at")?,
+            owner_user_id,
+            client_kind,
+            suspended,
+            suspended_reason,
+            allow_token_exchange: allow_tx,
+            allow_device_flow: allow_dev,
+            dcr_registered: dcr_reg,
+            dcr_expires_at: dcr_exp,
+        })
+    }
+    out
+}
+
+pub fn create_oidc_client(
+    tenant_id: str,
+    name: str,
+    confidential: bool,
+    redirect_uris_json: str,
+    allowed_scopes_json: str,
+    grant_types_json: str,
+    require_pkce: bool,
+    backchannel_logout_uri: str,
+    digest_key: [u8],
+    now: u64,
+) -> (StoredOidcClient, Option<str>) needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    if name.trim().is_empty() {
+        fail .InvalidInput("client name is required")
+    }
+    let cid = "vs_${vaelspire.core.random_hex(12u64)?}"
+    let raw_secret: Option<str> = if confidential {
+        .Some("vss_${vaelspire.core.random_hex(24u64)?}")
+    } else {
+        .None
+    }
+    let sec_digest: str = match raw_secret.clone() {
+        .Some(s) => vaelspire.core.keyed_digest_hex(digest_key, "vs.oidc.client_secret", s),
+        .None => "",
+    }
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_oidc_client")?} (client_id, tenant_id, name, confidential, secret_digest, redirect_uris_json, allowed_scopes_json, grant_types_json, require_pkce, backchannel_logout_uri, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, ${vaelspire.core.ph(d, 7u64)}, ${vaelspire.core.ph(d, 8u64)}, ${vaelspire.core.ph(d, 9u64)}, ${vaelspire.core.ph(d, 10u64)}, ${vaelspire.core.ph(d, 11u64)})",
+        [
+            vaelspire.core.vtext(cid.clone()),
+            vaelspire.core.vtext(tenant_id.clone()),
+            vaelspire.core.vtext(name.clone()),
+            vaelspire.core.vbool(confidential),
+            vaelspire.core.vtext(sec_digest.clone()),
+            vaelspire.core.vtext(redirect_uris_json.clone()),
+            vaelspire.core.vtext(allowed_scopes_json.clone()),
+            vaelspire.core.vtext(grant_types_json.clone()),
+            vaelspire.core.vbool(require_pkce),
+            vaelspire.core.vtext(backchannel_logout_uri.clone()),
+            vaelspire.core.vbig(now),
+        ],
+    )?
+    let client = StoredOidcClient {
+        client_id: cid,
+        tenant_id: tenant_id.clone(),
+        name: name.clone(),
+        confidential,
+        secret_digest: sec_digest,
+        redirect_uris_json: redirect_uris_json.clone(),
+        allowed_scopes_json: allowed_scopes_json.clone(),
+        grant_types_json: grant_types_json.clone(),
+        require_pkce,
+        backchannel_logout_uri: backchannel_logout_uri.clone(),
+        created_at: now,
+    }
+    (client, raw_secret)
+}
+
+pub fn update_oidc_client_lifecycle(
+    tenant_id: str,
+    client_id: str,
+    suspended: bool,
+    reason: str,
+    allow_device_flow: bool,
+    allow_token_exchange: bool,
+    now: u64,
+) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec("DELETE FROM ${vaelspire.core.qi(d, "vs_oidc_client_meta")?} WHERE client_id = ${vaelspire.core.ph(d, 1u64)}", [vaelspire.core.vtext(client_id.clone())])?
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_oidc_client_meta")?} (client_id, tenant_id, owner_user_id, client_kind, suspended, suspended_reason, allowed_resources_json, allow_token_exchange, allow_device_flow, max_session_grant_secs, dcr_registered, dcr_expires_at, jwks_json, jwks_uri, updated_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, '', 'standard', ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, '[]', ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, 3600, 0, 0, '', '', ${vaelspire.core.ph(d, 7u64)})",
+        [vaelspire.core.vtext(client_id.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vbool(suspended), vaelspire.core.vtext(reason.clone()), vaelspire.core.vbool(allow_token_exchange), vaelspire.core.vbool(allow_device_flow), vaelspire.core.vbig(now)],
+    )?
+}
+
+pub fn delete_oidc_client(tenant_id: str, client_id: str) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let _ = try { vaelspire.core.db_exec("DELETE FROM ${vaelspire.core.qi(d, "vs_oidc_client_meta")?} WHERE client_id = ${vaelspire.core.ph(d, 1u64)}", [vaelspire.core.vtext(client_id.clone())])? } catch { _ => () }
+    let n = vaelspire.core.db_exec_rows(
+        "DELETE FROM ${vaelspire.core.qi(d, "vs_oidc_client")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND client_id = ${vaelspire.core.ph(d, 2u64)}",
+        [vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(client_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("OIDC client not found")
+    }
+}
+
+pub fn render_oidc_discovery_json(cfg: vaelspire.core.VaelspireConfig) -> str {
+    let iss = cfg.effective_oidc_issuer()
+    let alg = cfg.oidc_signing_alg.as_str()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"issuer\":")
+    std.json.push_str(mut out, iss.clone())
+    out.push_str(",\"authorization_endpoint\":")
+    std.json.push_str(mut out, "${iss}/oauth2/authorize")
+    out.push_str(",\"token_endpoint\":")
+    std.json.push_str(mut out, "${iss}/oauth2/token")
+    out.push_str(",\"userinfo_endpoint\":")
+    std.json.push_str(mut out, "${iss}/oauth2/userinfo")
+    out.push_str(",\"jwks_uri\":")
+    std.json.push_str(mut out, "${iss}/.well-known/jwks.json")
+    out.push_str(",\"pushed_authorization_request_endpoint\":")
+    std.json.push_str(mut out, "${iss}/oauth2/par")
+    out.push_str(",\"device_authorization_endpoint\":")
+    std.json.push_str(mut out, "${iss}/oauth2/device_authorization")
+    out.push_str(",\"introspection_endpoint\":")
+    std.json.push_str(mut out, "${iss}/oauth2/introspect")
+    out.push_str(",\"revocation_endpoint\":")
+    std.json.push_str(mut out, "${iss}/oauth2/revoke")
+    out.push_str(",\"end_session_endpoint\":")
+    std.json.push_str(mut out, "${iss}/oauth2/logout")
+    out.push_str(",\"registration_endpoint\":")
+    std.json.push_str(mut out, "${iss}/oauth2/register")
+    out.push_str(",\"response_types_supported\":[\"code\"]")
+    out.push_str(",\"subject_types_supported\":[\"public\"]")
+    out.push_str(",\"id_token_signing_alg_values_supported\":[")
+    std.json.push_str(mut out, alg.clone())
+    out.push_str("],\"dpop_signing_alg_values_supported\":[\"ES256\",\"ES384\",\"EdDSA\"]")
+    out.push_str(",\"code_challenge_methods_supported\":[\"S256\"]")
+    out.push_str(",\"grant_types_supported\":[\"authorization_code\",\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\",\"urn:ietf:params:oauth:grant-type:token-exchange\"]")
+    out.push_str(",\"scopes_supported\":[\"openid\",\"profile\",\"email\",\"offline_access\"]")
+    out.push_str(",\"backchannel_logout_supported\":true,\"backchannel_logout_session_supported\":true")
+    out.push_str("}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+pub fn render_protected_resource_metadata_json(cfg: vaelspire.core.VaelspireConfig) -> str {
+    let iss = cfg.effective_oidc_issuer()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"resource\":")
+    std.json.push_str(mut out, vaelspire.core.strip_trailing_slash(cfg.issuer_url.clone()))
+    out.push_str(",\"authorization_servers\":[")
+    std.json.push_str(mut out, iss)
+    out.push_str("],\"bearer_methods_supported\":[\"header\"],\"dpop_bound_access_tokens_required\":false}")
+    try { out.to_str()? } catch { _ => "{}" }
+}

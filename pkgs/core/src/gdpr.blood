@@ -1,0 +1,101 @@
+namespace vaelspire.core
+
+pub fn build_user_export_json(tenant_id: str, user_id: str, now: u64) -> str needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let urows = db_query(
+        "SELECT id, tenant_id, email, email_verified, disabled, created_at, last_login_at FROM ${qi(d, "auth_user")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    if urows.is_empty() {
+        fail .NotFound("user not found")
+    }
+    let u = urows[0u64].clone()
+    let profile = get_user_profile(tenant_id.clone(), user_id.clone())?
+    let emails = list_user_emails(tenant_id.clone(), user_id.clone())?
+    let phones = list_user_phones(tenant_id.clone(), user_id.clone())?
+    let addrs = list_user_addresses(tenant_id.clone(), user_id.clone())?
+    let access = resolve_effective_access(tenant_id.clone(), user_id.clone())?
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema\":\"vaelspire.gdpr.export.v1\",\"exported_at\":")
+    out.push_u64(now)
+    out.push_str(",\"user\":{\"id\":")
+    std.json.push_str(mut out, rt(u.clone(), "id")?)
+    out.push_str(",\"tenant_id\":")
+    std.json.push_str(mut out, rt(u.clone(), "tenant_id")?)
+    out.push_str(",\"email\":")
+    std.json.push_str(mut out, rt(u.clone(), "email")?)
+    out.push_str(",\"email_verified\":")
+    out.push_str(if rb(u.clone(), "email_verified")? { "true" } else { "false" })
+    out.push_str(",\"created_at\":")
+    out.push_u64(ru(u, "created_at")?)
+    out.push_str("},\"profile\":{\"display_name\":")
+    std.json.push_str(mut out, profile.display_name)
+    out.push_str(",\"given_name\":")
+    std.json.push_str(mut out, profile.given_name)
+    out.push_str(",\"family_name\":")
+    std.json.push_str(mut out, profile.family_name)
+    out.push_str(",\"locale\":")
+    std.json.push_str(mut out, profile.locale)
+    out.push_str(",\"timezone\":")
+    std.json.push_str(mut out, profile.timezone)
+    out.push_str("},\"secondary_emails_count\":")
+    out.push_u64(emails.len())
+    out.push_str(",\"phones_count\":")
+    out.push_u64(phones.len())
+    out.push_str(",\"addresses_count\":")
+    out.push_u64(addrs.len())
+    out.push_str(",\"roles\":[")
+    let ri_idx = 0u64
+    while ri_idx < access.roles.len() {
+        if ri_idx > 0u64 { out.push_str(",") }
+        std.json.push_str(mut out, access.roles[ri_idx].clone())
+        ri_idx = ri_idx + 1u64
+    }
+    out.push_str("],\"groups\":[")
+    let gi = 0u64
+    while gi < access.groups.len() {
+        if gi > 0u64 { out.push_str(",") }
+        std.json.push_str(mut out, access.groups[gi].clone())
+        gi = gi + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+pub fn erase_user_gdpr(
+    tenant_id: str,
+    user_id: str,
+    digest_key: [u8],
+    now: u64,
+) -> str needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let d = dialect()
+    let urows = db_query(
+        "SELECT email FROM ${qi(d, "auth_user")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    if urows.is_empty() {
+        fail .NotFound("user not found")
+    }
+    let orig_email = rt(urows[0u64].clone(), "email")?
+    let policy = get_profile_policy(tenant_id.clone())?
+    if policy.forensic_hash_enabled {
+        let _ = record_forensic_hash(tenant_id.clone(), user_id.clone(), orig_email, "gdpr_erasure", digest_key, now)?
+    }
+
+    let erased_email = neotales.auth.erased_email_for_user(user_id.clone())
+    db_exec(
+        "UPDATE ${qi(d, "auth_user")?} SET email = ${ph(d, 1u64)}, email_verified = 0, disabled = 1 WHERE tenant_id = ${ph(d, 2u64)} AND id = ${ph(d, 3u64)}",
+        [vtext(erased_email.clone()), vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    db_exec("DELETE FROM ${qi(d, "auth_password")?} WHERE user_id = ${ph(d, 1u64)}", [vtext(user_id.clone())])?
+    db_exec("UPDATE ${qi(d, "auth_session")?} SET revoked_at = ${ph(d, 1u64)} WHERE user_id = ${ph(d, 2u64)} AND revoked_at = 0", [vbig(now), vtext(user_id.clone())])?
+    db_exec("UPDATE ${qi(d, "auth_api_key")?} SET revoked_at = ${ph(d, 1u64)} WHERE user_id = ${ph(d, 2u64)} AND revoked_at = 0", [vbig(now), vtext(user_id.clone())])?
+    db_exec("DELETE FROM ${qi(d, "vs_user_profile")?} WHERE user_id = ${ph(d, 1u64)}", [vtext(user_id.clone())])?
+    db_exec("DELETE FROM ${qi(d, "vs_user_email")?} WHERE user_id = ${ph(d, 1u64)}", [vtext(user_id.clone())])?
+    db_exec("DELETE FROM ${qi(d, "vs_user_phone")?} WHERE user_id = ${ph(d, 1u64)}", [vtext(user_id.clone())])?
+    db_exec("DELETE FROM ${qi(d, "vs_user_address")?} WHERE user_id = ${ph(d, 1u64)}", [vtext(user_id.clone())])?
+    db_exec("DELETE FROM ${qi(d, "vs_group_member")?} WHERE user_id = ${ph(d, 1u64)}", [vtext(user_id.clone())])?
+    db_exec("DELETE FROM ${qi(d, "vs_user_role")?} WHERE user_id = ${ph(d, 1u64)}", [vtext(user_id.clone())])?
+    erased_email
+}

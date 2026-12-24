@@ -1,0 +1,452 @@
+namespace vaelspire.core
+
+@derive(Eq, Show)
+pub struct AppRole {
+    pub id: str
+    pub tenant_id: str
+    pub app_id: str
+    pub name: str
+    pub description: str
+    pub managed_by_app: bool
+    pub created_at: u64
+}
+
+@derive(Eq, Show)
+pub struct AppPermission {
+    pub id: str
+    pub tenant_id: str
+    pub app_id: str
+    pub name: str
+    pub description: str
+    pub managed_by_app: bool
+    pub created_at: u64
+}
+
+@derive(Eq, Show)
+pub struct RbacGroup {
+    pub id: str
+    pub tenant_id: str
+    pub name: str
+    pub description: str
+    pub created_at: u64
+}
+
+@derive(Eq, Show)
+pub struct AppRegistryEntry {
+    pub tenant_id: str
+    pub app_id: str
+    pub display_name: str
+    pub description: str
+    pub launch_url: str
+    pub permissions_managed_by_app: bool
+    pub roles_managed_by_app: bool
+    pub last_synced_at: u64
+    pub updated_at: u64
+}
+
+@derive(Eq, Show)
+pub struct EffectiveAccess {
+    pub user_id: str
+    pub tenant_id: str
+    pub roles: Vec<str>
+    pub permissions: Vec<str>
+    pub groups: Vec<str>
+}
+
+pub fn list_roles(tenant_id: str, app_id_filter: Option<str>) -> Vec<AppRole> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = match app_id_filter {
+        .Some(aid) => db_query(
+            "SELECT id, tenant_id, app_id, name, description, managed_by_app, created_at FROM ${qi(d, "vs_app_role")?} WHERE tenant_id = ${ph(d, 1u64)} AND app_id = ${ph(d, 2u64)} ORDER BY name ASC",
+            [vtext(tenant_id.clone()), vtext(aid)],
+        )?,
+        .None => db_query(
+            "SELECT id, tenant_id, app_id, name, description, managed_by_app, created_at FROM ${qi(d, "vs_app_role")?} WHERE tenant_id = ${ph(d, 1u64)} ORDER BY name ASC",
+            [vtext(tenant_id.clone())],
+        )?,
+    }
+    let out: Vec<AppRole> = []
+    for row in rows.view_of() {
+        out.push(AppRole {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            app_id: rt(row.clone(), "app_id")?,
+            name: rt(row.clone(), "name")?,
+            description: rt(row.clone(), "description")?,
+            managed_by_app: rb(row.clone(), "managed_by_app")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn create_role(
+    tenant_id: str,
+    app_id: str,
+    name: str,
+    description: str,
+    managed_by_app: bool,
+    now: u64,
+) -> AppRole needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    if name.trim().is_empty() {
+        fail .InvalidInput("role name is required")
+    }
+    let id = new_id()?
+    let d = dialect()
+    let sql = "INSERT INTO ${qi(d, "vs_app_role")?} (id, tenant_id, app_id, name, description, managed_by_app, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)})"
+    db_exec(sql, [
+        vtext(id.clone()),
+        vtext(tenant_id.clone()),
+        vtext(app_id.clone()),
+        vtext(name.trim()),
+        vtext(description.clone()),
+        vbool(managed_by_app),
+        vbig(now),
+    ])?
+    AppRole {
+        id,
+        tenant_id: tenant_id.clone(),
+        app_id: app_id.clone(),
+        name: name.trim(),
+        description: description.clone(),
+        managed_by_app,
+        created_at: now,
+    }
+}
+
+pub fn delete_role(tenant_id: str, role_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec("DELETE FROM ${qi(d, "vs_app_role_permission")?} WHERE role_id = ${ph(d, 1u64)}", [vtext(role_id.clone())])?
+    db_exec("DELETE FROM ${qi(d, "vs_user_role")?} WHERE tenant_id = ${ph(d, 1u64)} AND role_id = ${ph(d, 2u64)}", [vtext(tenant_id.clone()), vtext(role_id.clone())])?
+    db_exec("DELETE FROM ${qi(d, "vs_group_role")?} WHERE role_id = ${ph(d, 1u64)}", [vtext(role_id.clone())])?
+    let n = db_exec_rows("DELETE FROM ${qi(d, "vs_app_role")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}", [vtext(tenant_id.clone()), vtext(role_id.clone())])?
+    if n == 0u64 {
+        fail .NotFound("role not found")
+    }
+}
+
+pub fn list_permissions(tenant_id: str, app_id_filter: Option<str>) -> Vec<AppPermission> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = match app_id_filter {
+        .Some(aid) => db_query(
+            "SELECT id, tenant_id, app_id, name, description, managed_by_app, created_at FROM ${qi(d, "vs_app_permission")?} WHERE tenant_id = ${ph(d, 1u64)} AND app_id = ${ph(d, 2u64)} ORDER BY name ASC",
+            [vtext(tenant_id.clone()), vtext(aid)],
+        )?,
+        .None => db_query(
+            "SELECT id, tenant_id, app_id, name, description, managed_by_app, created_at FROM ${qi(d, "vs_app_permission")?} WHERE tenant_id = ${ph(d, 1u64)} ORDER BY name ASC",
+            [vtext(tenant_id.clone())],
+        )?,
+    }
+    let out: Vec<AppPermission> = []
+    for row in rows.view_of() {
+        out.push(AppPermission {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            app_id: rt(row.clone(), "app_id")?,
+            name: rt(row.clone(), "name")?,
+            description: rt(row.clone(), "description")?,
+            managed_by_app: rb(row.clone(), "managed_by_app")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn create_permission(
+    tenant_id: str,
+    app_id: str,
+    name: str,
+    description: str,
+    managed_by_app: bool,
+    now: u64,
+) -> AppPermission needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    if name.trim().is_empty() {
+        fail .InvalidInput("permission name is required")
+    }
+    let id = new_id()?
+    let d = dialect()
+    let sql = "INSERT INTO ${qi(d, "vs_app_permission")?} (id, tenant_id, app_id, name, description, managed_by_app, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)})"
+    db_exec(sql, [
+        vtext(id.clone()),
+        vtext(tenant_id.clone()),
+        vtext(app_id.clone()),
+        vtext(name.trim()),
+        vtext(description.clone()),
+        vbool(managed_by_app),
+        vbig(now),
+    ])?
+    AppPermission {
+        id,
+        tenant_id: tenant_id.clone(),
+        app_id: app_id.clone(),
+        name: name.trim(),
+        description: description.clone(),
+        managed_by_app,
+        created_at: now,
+    }
+}
+
+pub fn delete_permission(tenant_id: str, perm_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec("DELETE FROM ${qi(d, "vs_app_role_permission")?} WHERE permission_id = ${ph(d, 1u64)}", [vtext(perm_id.clone())])?
+    let n = db_exec_rows("DELETE FROM ${qi(d, "vs_app_permission")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}", [vtext(tenant_id.clone()), vtext(perm_id.clone())])?
+    if n == 0u64 {
+        fail .NotFound("permission not found")
+    }
+}
+
+pub fn grant_permission_to_role(role_id: str, perm_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let existing = db_query(
+        "SELECT role_id FROM ${qi(d, "vs_app_role_permission")?} WHERE role_id = ${ph(d, 1u64)} AND permission_id = ${ph(d, 2u64)}",
+        [vtext(role_id.clone()), vtext(perm_id.clone())],
+    )?
+    if existing.is_empty() {
+        db_exec(
+            "INSERT INTO ${qi(d, "vs_app_role_permission")?} (role_id, permission_id) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)})",
+            [vtext(role_id.clone()), vtext(perm_id.clone())],
+        )?
+    }
+}
+
+pub fn revoke_permission_from_role(role_id: str, perm_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec(
+        "DELETE FROM ${qi(d, "vs_app_role_permission")?} WHERE role_id = ${ph(d, 1u64)} AND permission_id = ${ph(d, 2u64)}",
+        [vtext(role_id.clone()), vtext(perm_id.clone())],
+    )?
+}
+
+pub fn assign_role_to_user(tenant_id: str, user_id: str, role_id: str, now: u64) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let existing = db_query(
+        "SELECT role_id FROM ${qi(d, "vs_user_role")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} AND role_id = ${ph(d, 3u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(role_id.clone())],
+    )?
+    if existing.is_empty() {
+        db_exec(
+            "INSERT INTO ${qi(d, "vs_user_role")?} (tenant_id, user_id, role_id, assigned_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)})",
+            [vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(role_id.clone()), vbig(now)],
+        )?
+    }
+}
+
+pub fn list_groups(tenant_id: str) -> Vec<RbacGroup> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, name, description, created_at FROM ${qi(d, "vs_group")?} WHERE tenant_id = ${ph(d, 1u64)} ORDER BY name ASC",
+        [vtext(tenant_id.clone())],
+    )?
+    let out: Vec<RbacGroup> = []
+    for row in rows.view_of() {
+        out.push(RbacGroup {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            name: rt(row.clone(), "name")?,
+            description: rt(row.clone(), "description")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn create_group(tenant_id: str, name: str, description: str, now: u64) -> RbacGroup needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    if name.trim().is_empty() {
+        fail .InvalidInput("group name is required")
+    }
+    let id = new_id()?
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_group")?} (id, tenant_id, name, description, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(name.trim()), vtext(description.clone()), vbig(now)],
+    )?
+    RbacGroup { id, tenant_id: tenant_id.clone(), name: name.trim(), description: description.clone(), created_at: now }
+}
+
+pub fn add_group_member(group_id: str, user_id: str, now: u64) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let existing = db_query(
+        "SELECT user_id FROM ${qi(d, "vs_group_member")?} WHERE group_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)}",
+        [vtext(group_id.clone()), vtext(user_id.clone())],
+    )?
+    if existing.is_empty() {
+        db_exec(
+            "INSERT INTO ${qi(d, "vs_group_member")?} (group_id, user_id, added_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)})",
+            [vtext(group_id.clone()), vtext(user_id.clone()), vbig(now)],
+        )?
+    }
+}
+
+pub fn remove_group_member(group_id: str, user_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec(
+        "DELETE FROM ${qi(d, "vs_group_member")?} WHERE group_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)}",
+        [vtext(group_id.clone()), vtext(user_id.clone())],
+    )?
+}
+
+pub fn list_group_members(group_id: str) -> Vec<str> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT user_id FROM ${qi(d, "vs_group_member")?} WHERE group_id = ${ph(d, 1u64)} ORDER BY added_at ASC",
+        [vtext(group_id.clone())],
+    )?
+    let out: Vec<str> = []
+    for row in rows.view_of() {
+        out.push(rt(row.clone(), "user_id")?)
+    }
+    out
+}
+
+pub fn assign_role_to_group(group_id: str, role_id: str, now: u64) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let existing = db_query(
+        "SELECT role_id FROM ${qi(d, "vs_group_role")?} WHERE group_id = ${ph(d, 1u64)} AND role_id = ${ph(d, 2u64)}",
+        [vtext(group_id.clone()), vtext(role_id.clone())],
+    )?
+    if existing.is_empty() {
+        db_exec(
+            "INSERT INTO ${qi(d, "vs_group_role")?} (group_id, role_id, assigned_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)})",
+            [vtext(group_id.clone()), vtext(role_id.clone()), vbig(now)],
+        )?
+    }
+}
+
+pub fn list_app_registry(tenant_id: str) -> Vec<AppRegistryEntry> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT tenant_id, app_id, display_name, description, launch_url, permissions_managed_by_app, roles_managed_by_app, last_synced_at, updated_at FROM ${qi(d, "vs_app_registry")?} WHERE tenant_id = ${ph(d, 1u64)} ORDER BY app_id ASC",
+        [vtext(tenant_id.clone())],
+    )?
+    let out: Vec<AppRegistryEntry> = []
+    for row in rows.view_of() {
+        out.push(AppRegistryEntry {
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            app_id: rt(row.clone(), "app_id")?,
+            display_name: rt(row.clone(), "display_name")?,
+            description: rt(row.clone(), "description")?,
+            launch_url: rt(row.clone(), "launch_url")?,
+            permissions_managed_by_app: rb(row.clone(), "permissions_managed_by_app")?,
+            roles_managed_by_app: rb(row.clone(), "roles_managed_by_app")?,
+            last_synced_at: ru(row.clone(), "last_synced_at")?,
+            updated_at: ru(row.clone(), "updated_at")?,
+        })
+    }
+    out
+}
+
+pub fn sync_app_rbac(
+    tenant_id: str,
+    app_id: str,
+    display_name: str,
+    description: str,
+    launch_url: str,
+    permissions: Vec<str>,
+    roles: Vec<str>,
+    now: u64,
+) -> AppRegistryEntry needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let d = dialect()
+    db_exec(
+        "DELETE FROM ${qi(d, "vs_app_registry")?} WHERE tenant_id = ${ph(d, 1u64)} AND app_id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(app_id.clone())],
+    )?
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_app_registry")?} (tenant_id, app_id, display_name, description, launch_url, permissions_managed_by_app, roles_managed_by_app, last_synced_at, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, 1, 1, ${ph(d, 6u64)}, ${ph(d, 7u64)})",
+        [vtext(tenant_id.clone()), vtext(app_id.clone()), vtext(display_name.clone()), vtext(description.clone()), vtext(launch_url.clone()), vbig(now), vbig(now)],
+    )?
+
+    let existing_perms = list_permissions(tenant_id.clone(), .Some(app_id.clone()))?
+    for p_name in permissions.view_of() {
+        let found = false
+        for ep in existing_perms.view_of() {
+            if ep.name == p_name.clone() { found = true }
+        }
+        if !found {
+            let _ = create_permission(tenant_id.clone(), app_id.clone(), p_name.clone(), "", true, now)?
+        }
+    }
+
+    let existing_roles = list_roles(tenant_id.clone(), .Some(app_id.clone()))?
+    for r_name in roles.view_of() {
+        let found = false
+        for er in existing_roles.view_of() {
+            if er.name == r_name.clone() { found = true }
+        }
+        if !found {
+            let _ = create_role(tenant_id.clone(), app_id.clone(), r_name.clone(), "", true, now)?
+        }
+    }
+
+    AppRegistryEntry {
+        tenant_id: tenant_id.clone(),
+        app_id: app_id.clone(),
+        display_name: display_name.clone(),
+        description: description.clone(),
+        launch_url: launch_url.clone(),
+        permissions_managed_by_app: true,
+        roles_managed_by_app: true,
+        last_synced_at: now,
+        updated_at: now,
+    }
+}
+
+pub fn resolve_effective_access(tenant_id: str, user_id: str) -> EffectiveAccess needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let role_ids: Vec<str> = []
+    let role_names: Vec<str> = []
+    let group_names: Vec<str> = []
+    let perm_names: Vec<str> = []
+
+    // Direct user roles
+    let direct_rows = db_query(
+        "SELECT r.id, r.name FROM ${qi(d, "vs_user_role")?} ur JOIN ${qi(d, "vs_app_role")?} r ON ur.role_id = r.id WHERE ur.tenant_id = ${ph(d, 1u64)} AND ur.user_id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    for row in direct_rows.view_of() {
+        let rid = rt(row.clone(), "id")?
+        let rname = rt(row.clone(), "name")?
+        if !role_ids.contains(rid.clone()) { role_ids.push(rid) }
+        if !role_names.contains(rname.clone()) { role_names.push(rname) }
+    }
+
+    // Group memberships and group roles
+    let grp_rows = db_query(
+        "SELECT g.id, g.name FROM ${qi(d, "vs_group_member")?} gm JOIN ${qi(d, "vs_group")?} g ON gm.group_id = g.id WHERE g.tenant_id = ${ph(d, 1u64)} AND gm.user_id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    for grow in grp_rows.view_of() {
+        let gid = rt(grow.clone(), "id")?
+        let gname = rt(grow.clone(), "name")?
+        if !group_names.contains(gname.clone()) { group_names.push(gname) }
+        let gr_rows = db_query(
+            "SELECT r.id, r.name FROM ${qi(d, "vs_group_role")?} gr JOIN ${qi(d, "vs_app_role")?} r ON gr.role_id = r.id WHERE gr.group_id = ${ph(d, 1u64)}",
+            [vtext(gid)],
+        )?
+        for rrow in gr_rows.view_of() {
+            let rid = rt(rrow.clone(), "id")?
+            let rname = rt(rrow.clone(), "name")?
+            if !role_ids.contains(rid.clone()) { role_ids.push(rid) }
+            if !role_names.contains(rname.clone()) { role_names.push(rname) }
+        }
+    }
+
+    // Permissions from all collected role_ids
+    for rid in role_ids.view_of() {
+        let p_rows = db_query(
+            "SELECT p.name FROM ${qi(d, "vs_app_role_permission")?} rp JOIN ${qi(d, "vs_app_permission")?} p ON rp.permission_id = p.id WHERE rp.role_id = ${ph(d, 1u64)}",
+            [vtext(rid.clone())],
+        )?
+        for prow in p_rows.view_of() {
+            let pname = rt(prow.clone(), "name")?
+            if !perm_names.contains(pname.clone()) { perm_names.push(pname) }
+        }
+    }
+
+    EffectiveAccess {
+        user_id: user_id.clone(),
+        tenant_id: tenant_id.clone(),
+        roles: role_names,
+        permissions: perm_names,
+        groups: group_names,
+    }
+}

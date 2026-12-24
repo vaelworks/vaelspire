@@ -1,0 +1,223 @@
+namespace vaelspire.protocols
+
+@derive(Eq, Show)
+pub struct DeviceCodeRecord {
+    pub device_code: str
+    pub user_code: str
+    pub tenant_id: str
+    pub client_id: str
+    pub scope: str
+    pub resource: str
+    pub status: str
+    pub approved_user_id: str
+    pub interval_secs: u64
+    pub expires_at: u64
+}
+
+@derive(Eq, Show)
+pub struct AgentSessionGrant {
+    pub id: str
+    pub tenant_id: str
+    pub user_id: str
+    pub client_id: str
+    pub scope: str
+    pub resource: str
+    pub revoked: bool
+    pub expires_at: u64
+    pub created_at: u64
+}
+
+pub fn start_device_authorization(
+    tenant_id: str,
+    client_id: str,
+    scope: str,
+    resource: str,
+    digest_key: [u8],
+    now: u64,
+) -> DeviceCodeRecord needs { neotales.db.Db, std.sys.Random } fails { vaelspire.core.CoreError } {
+    let raw_dc = "vs_dc_${vaelspire.core.random_hex(24u64)?}"
+    let dig = vaelspire.core.keyed_digest_hex(digest_key, "vs.device.code", raw_dc.clone())
+    let raw_uc = vaelspire.core.ascii_upper(vaelspire.core.random_hex(4u64)?)
+    let user_code = "${raw_uc[0u64..4u64]}-${raw_uc[4u64..8u64]}"
+    let expires_at = now + 600u64
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_device_code")?} (device_code_digest, user_code, tenant_id, client_id, scope, resource, status, approved_user_id, interval_secs, last_poll_at, expires_at, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, 'pending', '', 5, 0, ${vaelspire.core.ph(d, 7u64)}, ${vaelspire.core.ph(d, 8u64)})",
+        [vaelspire.core.vtext(dig), vaelspire.core.vtext(user_code.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(client_id.clone()), vaelspire.core.vtext(scope.clone()), vaelspire.core.vtext(resource.clone()), vaelspire.core.vbig(expires_at), vaelspire.core.vbig(now)],
+    )?
+    DeviceCodeRecord {
+        device_code: raw_dc,
+        user_code,
+        tenant_id: tenant_id.clone(),
+        client_id: client_id.clone(),
+        scope: scope.clone(),
+        resource: resource.clone(),
+        status: "pending",
+        approved_user_id: "",
+        interval_secs: 5u64,
+        expires_at,
+    }
+}
+
+pub fn inspect_device_code(user_code: str) -> DeviceCodeRecord needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let uc = vaelspire.core.ascii_upper(user_code.trim())
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT user_code, tenant_id, client_id, scope, resource, status, approved_user_id, interval_secs, expires_at FROM ${vaelspire.core.qi(d, "vs_device_code")?} WHERE user_code = ${vaelspire.core.ph(d, 1u64)}",
+        [vaelspire.core.vtext(uc)],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("device code not found")
+    }
+    let row = rows[0u64].clone()
+    DeviceCodeRecord {
+        device_code: "",
+        user_code: vaelspire.core.rt(row.clone(), "user_code")?,
+        tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+        client_id: vaelspire.core.rt(row.clone(), "client_id")?,
+        scope: vaelspire.core.rt(row.clone(), "scope")?,
+        resource: vaelspire.core.rt(row.clone(), "resource")?,
+        status: vaelspire.core.rt(row.clone(), "status")?,
+        approved_user_id: vaelspire.core.rt(row.clone(), "approved_user_id")?,
+        interval_secs: vaelspire.core.ru(row.clone(), "interval_secs")?,
+        expires_at: vaelspire.core.ru(row, "expires_at")?,
+    }
+}
+
+pub fn approve_device_code(user_code: str, user_id: str, approve: bool) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let uc = vaelspire.core.ascii_upper(user_code.trim())
+    let status: str = if approve { "approved" } else { "denied" }
+    let d = vaelspire.core.dialect()
+    let n = vaelspire.core.db_exec_rows(
+        "UPDATE ${vaelspire.core.qi(d, "vs_device_code")?} SET status = ${vaelspire.core.ph(d, 1u64)}, approved_user_id = ${vaelspire.core.ph(d, 2u64)} WHERE user_code = ${vaelspire.core.ph(d, 3u64)} AND status = 'pending'",
+        [vaelspire.core.vtext(status), vaelspire.core.vtext(user_id.clone()), vaelspire.core.vtext(uc)],
+    )?
+    if n == 0u64 {
+        fail .NotFound("pending device code not found")
+    }
+}
+
+pub fn poll_device_code(device_code: str, digest_key: [u8], now: u64) -> DeviceCodeRecord needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let dig = vaelspire.core.keyed_digest_hex(digest_key, "vs.device.code", device_code)
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT user_code, tenant_id, client_id, scope, resource, status, approved_user_id, interval_secs, expires_at FROM ${vaelspire.core.qi(d, "vs_device_code")?} WHERE device_code_digest = ${vaelspire.core.ph(d, 1u64)}",
+        [vaelspire.core.vtext(dig.clone())],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("expired_token")
+    }
+    let row = rows[0u64].clone()
+    let exp = vaelspire.core.ru(row.clone(), "expires_at")?
+    if now >= exp {
+        fail .InvalidInput("expired_token")
+    }
+    let status = vaelspire.core.rt(row.clone(), "status")?
+    if status == "pending" {
+        fail .InvalidInput("authorization_pending")
+    }
+    if status == "denied" {
+        fail .Forbidden("access_denied")
+    }
+    if status != "approved" {
+        fail .InvalidInput("expired_token")
+    }
+    vaelspire.core.db_exec(
+        "UPDATE ${vaelspire.core.qi(d, "vs_device_code")?} SET status = 'consumed' WHERE device_code_digest = ${vaelspire.core.ph(d, 1u64)}",
+        [vaelspire.core.vtext(dig)],
+    )?
+    DeviceCodeRecord {
+        device_code: "",
+        user_code: vaelspire.core.rt(row.clone(), "user_code")?,
+        tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+        client_id: vaelspire.core.rt(row.clone(), "client_id")?,
+        scope: vaelspire.core.rt(row.clone(), "scope")?,
+        resource: vaelspire.core.rt(row.clone(), "resource")?,
+        status: "consumed",
+        approved_user_id: vaelspire.core.rt(row.clone(), "approved_user_id")?,
+        interval_secs: vaelspire.core.ru(row.clone(), "interval_secs")?,
+        expires_at: exp,
+    }
+}
+
+pub fn create_agent_session(
+    tenant_id: str,
+    user_id: str,
+    client_id: str,
+    scope: str,
+    resource: str,
+    ttl_secs: u64,
+    now: u64,
+) -> AgentSessionGrant needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    let id = vaelspire.core.new_id()?
+    let capped_ttl = if ttl_secs == 0u64 || ttl_secs > 86_400u64 { 3600u64 } else { ttl_secs }
+    let exp = now + capped_ttl
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_agent_session_grant")?} (id, tenant_id, user_id, client_id, scope, resource, revoked, expires_at, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, 0, ${vaelspire.core.ph(d, 7u64)}, ${vaelspire.core.ph(d, 8u64)})",
+        [vaelspire.core.vtext(id.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(user_id.clone()), vaelspire.core.vtext(client_id.clone()), vaelspire.core.vtext(scope.clone()), vaelspire.core.vtext(resource.clone()), vaelspire.core.vbig(exp), vaelspire.core.vbig(now)],
+    )?
+    AgentSessionGrant {
+        id,
+        tenant_id: tenant_id.clone(),
+        user_id: user_id.clone(),
+        client_id: client_id.clone(),
+        scope: scope.clone(),
+        resource: resource.clone(),
+        revoked: false,
+        expires_at: exp,
+        created_at: now,
+    }
+}
+
+pub fn list_agent_sessions(tenant_id: str, user_id: str) -> Vec<AgentSessionGrant> needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT id, tenant_id, user_id, client_id, scope, resource, revoked, expires_at, created_at FROM ${vaelspire.core.qi(d, "vs_agent_session_grant")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND user_id = ${vaelspire.core.ph(d, 2u64)} ORDER BY created_at DESC",
+        [vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(user_id.clone())],
+    )?
+    let out: Vec<AgentSessionGrant> = []
+    for row in rows.view_of() {
+        out.push(AgentSessionGrant {
+            id: vaelspire.core.rt(row.clone(), "id")?,
+            tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+            user_id: vaelspire.core.rt(row.clone(), "user_id")?,
+            client_id: vaelspire.core.rt(row.clone(), "client_id")?,
+            scope: vaelspire.core.rt(row.clone(), "scope")?,
+            resource: vaelspire.core.rt(row.clone(), "resource")?,
+            revoked: vaelspire.core.rb(row.clone(), "revoked")?,
+            expires_at: vaelspire.core.ru(row.clone(), "expires_at")?,
+            created_at: vaelspire.core.ru(row, "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn revoke_agent_session(tenant_id: str, user_id: str, grant_id: str) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let n = vaelspire.core.db_exec_rows(
+        "UPDATE ${vaelspire.core.qi(d, "vs_agent_session_grant")?} SET revoked = 1 WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND user_id = ${vaelspire.core.ph(d, 2u64)} AND id = ${vaelspire.core.ph(d, 3u64)}",
+        [vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(user_id.clone()), vaelspire.core.vtext(grant_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("agent session not found")
+    }
+}
+
+pub fn revoke_token_jti(tenant_id: str, jti: str, expires_at: u64, now: u64) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec("DELETE FROM ${vaelspire.core.qi(d, "vs_revoked_token")?} WHERE jti = ${vaelspire.core.ph(d, 1u64)}", [vaelspire.core.vtext(jti.clone())])?
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_revoked_token")?} (jti, tenant_id, expires_at, revoked_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)})",
+        [vaelspire.core.vtext(jti.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vbig(expires_at), vaelspire.core.vbig(now)],
+    )?
+}
+
+pub fn is_token_jti_revoked(jti: str) -> bool needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT jti FROM ${vaelspire.core.qi(d, "vs_revoked_token")?} WHERE jti = ${vaelspire.core.ph(d, 1u64)}",
+        [vaelspire.core.vtext(jti.clone())],
+    )?
+    !rows.is_empty()
+}

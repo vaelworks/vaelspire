@@ -1,0 +1,348 @@
+namespace vaelspire.cli
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn flag_value(args: Vec<str>, name: str) -> Option<str> {
+    let prefix = "${name}="
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == name && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+        if a.starts_with(prefix.clone()) {
+            return .Some("${a[prefix.len()..a.len()]}")
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args.view_of() {
+        if a == name { return true }
+    }
+    false
+}
+
+priv fn parse_port_from_bind(bind: str) -> u16 {
+    let idx = bind.len()
+    let colon: Option<u64> = .None
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if bind.byte(idx) == 58u8 {
+            colon = .Some(idx)
+            break
+        }
+    }
+    match colon {
+        .Some(c) => {
+            let p_str = "${bind[(c + 1u64)..bind.len()]}"
+            let n = try { std.num.parse_u64(p_str)? } catch { _ => 8080u64 }
+            if n == 0u64 || n > 65535u64 { 8080u16 } else { n.to_u16() }
+        }
+        .None => 8080u16,
+    }
+}
+
+priv fn apply_global_flags(mut cfg: vaelspire.core.VaelspireConfig, args: Vec<str>) {
+    if flag_value(args.clone(), "--bind") is .Some(v) { cfg.bind = v }
+    if flag_value(args.clone(), "--issuer-url") is .Some(v) { cfg.issuer_url = v }
+    if flag_value(args.clone(), "--database-url") is .Some(v) { cfg.database_url = v }
+    if flag_value(args.clone(), "--tenant") is .Some(v) { cfg.default_tenant = v }
+    if flag_value(args.clone(), "--auth-prefix") is .Some(v) { cfg.routes.auth_prefix = vaelspire.core.normalize_prefix(v) }
+    if flag_value(args.clone(), "--oidc-prefix") is .Some(v) { cfg.routes.oidc_prefix = vaelspire.core.normalize_prefix(v) }
+    if flag_value(args.clone(), "--api-prefix") is .Some(v) { cfg.routes.api_prefix = vaelspire.core.normalize_prefix(v) }
+    if flag_value(args.clone(), "--ui-prefix") is .Some(v) { cfg.routes.ui_prefix = vaelspire.core.normalize_prefix(v) }
+    if flag_value(args.clone(), "--ui-mode") is .Some(v) {
+        if vaelspire.core.UiMode.parse(v) is .Some(m) { cfg.routes.ui_mode = m }
+    }
+    if has_flag(args.clone(), "--insecure-http") { cfg.cookie_secure = false }
+    if has_flag(args.clone(), "--disable-roles") { cfg.enable_roles = false }
+    if has_flag(args.clone(), "--disable-oidc") { cfg.enable_oidc = false }
+    if has_flag(args.clone(), "--disable-saml") { cfg.enable_saml = false }
+    if has_flag(args.clone(), "--disable-scim") { cfg.enable_scim = false }
+    if has_flag(args.clone(), "--disable-gdpr") { cfg.enable_gdpr = false }
+    if has_flag(args.clone(), "--disable-org-portal") { cfg.enable_org_portal = false }
+    if has_flag(args, "--disable-proxy-apps") { cfg.enable_proxy_apps = false }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    write_line("vaelspire ${vaelspire.core.VERSION} - Identity & Authentication Platform (Blood)")
+    write_line("")
+    write_line("USAGE:")
+    write_line("  vaelspire [GLOBAL OPTIONS] <COMMAND> [ARGS]")
+    write_line("")
+    write_line("COMMANDS:")
+    write_line("  serve         Start the HTTP identity server")
+    write_line("  migrate       Apply pending database migrations and exit")
+    write_line("  keygen        Generate fresh cryptographic secrets")
+    write_line("  routes        Print effective mounted routes [--json]")
+    write_line("  config dump   Dump effective configuration with secrets redacted")
+    write_line("  admin         Administrative provisioning (bootstrap, email-rules, bot-policy)")
+    write_line("  user          User lifecycle & GDPR (list, create, disable, export, gdpr-erase)")
+    write_line("  org           Organization policy, domains, and upstream IdPs")
+    write_line("  rbac          Roles, permissions, groups, and effective access")
+    write_line("  proxy         Protected sites & outpost apps")
+    write_line("  cleanup       Prune expired DCR clients, device codes, grants, and revocations")
+    write_line("  version       Print version information")
+}
+
+priv fn first_positional(args: Vec<str>) -> Option<str> {
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.starts_with("-") {
+            if !a.contains("=") && (a == "--bind" || a == "--issuer-url" || a == "--database-url" || a == "--tenant" || a == "--auth-prefix" || a == "--oidc-prefix" || a == "--api-prefix" || a == "--ui-prefix" || a == "--ui-mode" || a == "--env-file") {
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        } else {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+priv fn second_positional(args: Vec<str>) -> Option<str> {
+    let seen = 0u64
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.starts_with("-") {
+            if !a.contains("=") && (a == "--bind" || a == "--issuer-url" || a == "--database-url" || a == "--tenant" || a == "--auth-prefix" || a == "--oidc-prefix" || a == "--api-prefix" || a == "--ui-prefix" || a == "--ui-mode" || a == "--env-file" || a == "--email" || a == "--password" || a == "--id" || a == "--name" || a == "--domain" || a == "--slug" || a == "--upstream") {
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        } else {
+            seen = seen + 1u64
+            if seen == 2u64 { return .Some(a) }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || has_flag(args.clone(), "--help") || has_flag(args.clone(), "-h") {
+            print_help()
+            return 0u8
+        }
+        if has_flag(args.clone(), "--version") || has_flag(args.clone(), "-V") {
+            write_line("vaelspire ${vaelspire.core.VERSION}")
+            return 0u8
+        }
+
+        let cmd = first_positional(args.clone()) ?? "help"
+        if cmd == "version" {
+            write_line("vaelspire ${vaelspire.core.VERSION}")
+            return 0u8
+        }
+        if cmd == "help" {
+            print_help()
+            return 0u8
+        }
+
+        let env_file = flag_value(args.clone(), "--env-file")
+        let cfg = vaelspire.core.load_config_from_env(env_file)
+        apply_global_flags(mut cfg, args.clone())
+
+        if cmd == "keygen" {
+            let ak = try { vaelspire.core.random_hex(32u64)? } catch { _ => "" }
+            let dk = try { vaelspire.core.random_hex(32u64)? } catch { _ => "" }
+            let mk = try { vaelspire.core.random_hex(32u64)? } catch { _ => "" }
+            let ck = try { vaelspire.core.random_hex(32u64)? } catch { _ => "" }
+            write_line("APP_KEY=${ak}")
+            write_line("VAELSPIRE_DIGEST_KEY=${dk}")
+            write_line("VAELSPIRE_MFA_KEY=${mk}")
+            write_line("VAELSPIRE_CSRF_SECRET=${ck}")
+            return 0u8
+        }
+
+        if cmd == "config" {
+            write_line(cfg.dump_redacted_json())
+            return 0u8
+        }
+
+        if cmd == "routes" {
+            let entries = cfg.routes.describe_routes(
+                cfg.enable_api_keys,
+                cfg.enable_roles,
+                cfg.enable_oidc,
+                cfg.enable_saml,
+                cfg.enable_scim,
+                cfg.enable_gdpr,
+            )
+            if has_flag(args, "--json") {
+                let out = std.bytes.Bytes.new()
+                out.push_str("[")
+                let i = 0u64
+                while i < entries.len() {
+                    if i > 0u64 { out.push_str(",") }
+                    let e = entries[i].clone()
+                    out.push_str("{\"group\":")
+                    std.json.push_str(mut out, e.group)
+                    out.push_str(",\"method\":")
+                    std.json.push_str(mut out, e.method)
+                    out.push_str(",\"path\":")
+                    std.json.push_str(mut out, e.path)
+                    out.push_str(",\"description\":")
+                    std.json.push_str(mut out, e.description)
+                    out.push_str("}")
+                    i = i + 1u64
+                }
+                out.push_str("]")
+                write_line(try { out.to_str()? } catch { _ => "[]" })
+            } else {
+                for e in entries.view_of() {
+                    write_line("${e.group}\t${e.method}\t${e.path}\t${e.description}")
+                }
+            }
+            return 0u8
+        }
+
+        let db_path = cfg.sqlite_path()
+        let sqlite_cfg = if db_path == ":memory:" {
+            neotales.db.sqlite.SqliteConfig.in_memory()
+        } else {
+            neotales.db.sqlite.SqliteConfig.new(db_path)
+        }
+
+        if cmd == "serve" {
+            let port = parse_port_from_bind(cfg.bind.clone())
+            let wcfg = vaelspire.server.build_web_config(cfg.clone())
+            let rc: u8 = try {
+                provide {
+                    neotales.db.sqlite.SqliteDb(sqlite_cfg),
+                    neotales.auth.DbAuthStore,
+                    neotales.auth.AuditHook.None,
+                    vaelspire.server.VaelspireApp(cfg.clone(), 0u64),
+                    neotales.web.AsExchange(move wcfg),
+                    neotales.web.SessionStore.Memory,
+                    neotales.web.EventSink.None,
+                    neotales.web.AuditEventHook.None,
+                    http.Ticker.None,
+                    http.SseHub.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None,
+                } {
+                    let now = vaelspire.core.now_unix()
+                    let init_res = try {
+                        vaelspire.core.apply_all_schemas(cfg.clone())?
+                        let _ = vaelspire.server.ensure_default_tenant(cfg.clone(), now)?
+                        0u8
+                    } catch { e => {
+                        write_err("vaelspire startup error: ${e.message()}")
+                        1u8
+                    } }
+                    if init_res != 0u8 {
+                        init_res
+                    } else {
+                        write_line("vaelspire ${vaelspire.core.VERSION} listening on port ${port}")
+                        try {
+                            neotales.web.serve_web(port)?
+                            0u8
+                        } catch { _ => {
+                            write_err("vaelspire server stopped with error")
+                            1u8
+                        } }
+                    }
+                }
+            } catch { _ => {
+                write_err("vaelspire database initialization failed")
+                1u8
+            } }
+            return rc
+        }
+
+        // Database-backed management commands
+        let sub = second_positional(args.clone()) ?? ""
+        let rc: u8 = try {
+            provide {
+                neotales.db.sqlite.SqliteDb(sqlite_cfg),
+                neotales.auth.DbAuthStore,
+                neotales.auth.AuditHook.None,
+            } {
+                let now = vaelspire.core.now_unix()
+                try {
+                    vaelspire.core.apply_all_schemas(cfg.clone())?
+                    let tid = vaelspire.server.ensure_default_tenant(cfg.clone(), now)?
+
+                    if cmd == "migrate" {
+                        write_line("migrations applied (tenant=${tid})")
+                        0u8
+                    } else if cmd == "cleanup" {
+                        let sum = vaelspire.core.cleanup_expired_artifacts(now)?
+                        if has_flag(args.clone(), "--json") {
+                            write_line("{\"expired_dcr_clients\":${sum.expired_dcr_clients},\"expired_device_codes\":${sum.expired_device_codes},\"expired_agent_grants\":${sum.expired_agent_grants},\"expired_revoked_tokens\":${sum.expired_revoked_tokens}}")
+                        } else {
+                            write_line("cleaned dcr=${sum.expired_dcr_clients} device=${sum.expired_device_codes} grants=${sum.expired_agent_grants} revoked=${sum.expired_revoked_tokens}")
+                        }
+                        0u8
+                    } else if cmd == "admin" && sub == "bootstrap" {
+                        let email = flag_value(args.clone(), "--email") ?? ""
+                        let pw = flag_value(args.clone(), "--password") ?? ""
+                        if email.is_empty() || pw.is_empty() {
+                            write_err("usage: vaelspire admin bootstrap --email <EMAIL> --password <PASSWORD>")
+                            2u8
+                        } else {
+                            let eng = vaelspire.server.build_auth_engine(cfg.clone())
+                            let u = try { eng.register(tid.clone(), email, pw, now)? } catch { _ => {
+                                write_err("failed to register admin user")
+                                return 1u8
+                            } }
+                            let role = vaelspire.core.create_role(tid.clone(), "", "admin", "Administrator", false, now)?
+                            vaelspire.core.assign_role_to_user(tid, u.id.clone(), role.id, now)?
+                            write_line("bootstrapped admin user id=${u.id}")
+                            0u8
+                        }
+                    } else if cmd == "user" && sub == "list" {
+                        let users = vaelspire.core.list_tenant_users(tid, 50u64, 0u64)?
+                        for u in users.view_of() {
+                            write_line("${u.id}\t${u.email}\tdisabled=${u.disabled}")
+                        }
+                        0u8
+                    } else if cmd == "org" && sub == "domain-list" {
+                        let doms = vaelspire.core.list_org_domains(tid)?
+                        for d in doms.view_of() {
+                            write_line("${d.id}\t${d.domain}\tverified=${d.verified}")
+                        }
+                        0u8
+                    } else if cmd == "rbac" && sub == "role-list" {
+                        let roles = vaelspire.core.list_roles(tid, .None)?
+                        for r in roles.view_of() {
+                            write_line("${r.id}\t${r.name}\tapp=${r.app_id}")
+                        }
+                        0u8
+                    } else if cmd == "proxy" && sub == "list" {
+                        let apps = vaelspire.core.list_proxy_apps(tid)?
+                        for a in apps.view_of() {
+                            write_line("${a.id}\t${a.slug}\t${a.upstream_url}")
+                        }
+                        0u8
+                    } else {
+                        write_err("unknown command: ${cmd} ${sub}")
+                        2u8
+                    }
+                } catch { e => {
+                    write_err("error: ${e.message()}")
+                    1u8
+                } }
+            }
+        } catch { _ => {
+            write_err("vaelspire database error")
+            1u8
+        } }
+        rc
+    }
+}

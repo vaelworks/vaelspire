@@ -1,0 +1,171 @@
+namespace vaelspire.server
+
+pub fn register_vaelspire_routes(mut router: neotales.web.WebRouter, cfg: vaelspire.core.VaelspireConfig) {
+    let api_mask = neotales.web.MiddlewareMask.api()
+    let root_g = neotales.web.RouteGroup.new("", api_mask)
+    let auth_g = neotales.web.RouteGroup.new(vaelspire.core.normalize_prefix(cfg.routes.auth_prefix.clone()), api_mask)
+    let oidc_g = neotales.web.RouteGroup.new(vaelspire.core.normalize_prefix(cfg.routes.oidc_prefix.clone()), api_mask)
+    let plat_g = neotales.web.RouteGroup.new(vaelspire.core.normalize_prefix(cfg.routes.api_prefix.clone()), api_mask)
+
+    // Always at root for SPA discovery
+    root_g.get(mut router, "/ui-config.json", RT_UI_CONFIG)
+
+    // Auth routes
+    auth_g.post(mut router, "/sign-up", RT_SIGN_UP)
+    auth_g.post(mut router, "/sign-in", RT_SIGN_IN)
+    auth_g.post(mut router, "/sign-out", RT_SIGN_OUT)
+    auth_g.get(mut router, "/session", RT_SESSION)
+    auth_g.get(mut router, "/sessions", RT_SESSIONS_LIST)
+    auth_g.delete(mut router, "/sessions/{session_id}", RT_SESSION_REVOKE)
+    auth_g.post(mut router, "/password/change", RT_PASSWORD_CHANGE)
+    auth_g.post(mut router, "/password/reset/request", RT_PASSWORD_RESET_REQ)
+    auth_g.post(mut router, "/password/reset", RT_PASSWORD_RESET)
+    auth_g.post(mut router, "/email/verify/request", RT_EMAIL_VERIFY_REQ)
+    auth_g.post(mut router, "/email/verify", RT_EMAIL_VERIFY)
+    auth_g.post(mut router, "/email/sign-in/request", RT_MAGIC_LINK_REQ)
+    auth_g.post(mut router, "/email/sign-in", RT_MAGIC_LINK_SIGNIN)
+    auth_g.post(mut router, "/mfa/enroll", RT_MFA_ENROLL)
+    auth_g.post(mut router, "/mfa/verify", RT_MFA_VERIFY)
+    auth_g.delete(mut router, "/user", RT_USER_DELETE)
+    if cfg.enable_api_keys {
+        auth_g.get(mut router, "/api-keys", RT_API_KEYS_LIST)
+        auth_g.post(mut router, "/api-keys", RT_API_KEYS_CREATE)
+        auth_g.get(mut router, "/api-keys/verify", RT_API_KEYS_VERIFY)
+        auth_g.delete(mut router, "/api-keys/{key_id}", RT_API_KEYS_DELETE)
+    }
+
+    // OIDC & Agent OAuth routes
+    if cfg.enable_oidc {
+        if !vaelspire.core.normalize_prefix(cfg.routes.oidc_prefix.clone()).is_empty() {
+            root_g.get(mut router, "/.well-known/oauth-protected-resource", RT_OIDC_PROTECTED_RESOURCE_ROOT)
+        }
+        oidc_g.get(mut router, "/.well-known/openid-configuration", RT_OIDC_DISCOVERY)
+        oidc_g.get(mut router, "/.well-known/oauth-authorization-server", RT_OIDC_AUTH_SERVER)
+        oidc_g.get(mut router, "/.well-known/oauth-protected-resource", RT_OIDC_PROTECTED_RESOURCE)
+        oidc_g.get(mut router, "/.well-known/jwks.json", RT_OIDC_JWKS)
+        oidc_g.post(mut router, "/oauth2/device_authorization", RT_OIDC_DEVICE_AUTH)
+        oidc_g.get(mut router, "/oauth2/device", RT_OIDC_DEVICE_INSPECT)
+        oidc_g.post(mut router, "/oauth2/device/approve", RT_OIDC_DEVICE_APPROVE)
+        oidc_g.post(mut router, "/oauth2/token", RT_OIDC_TOKEN)
+        oidc_g.get(mut router, "/oauth2/userinfo", RT_OIDC_USERINFO)
+        oidc_g.post(mut router, "/oauth2/introspect", RT_OIDC_INTROSPECT)
+        oidc_g.post(mut router, "/oauth2/revoke", RT_OIDC_REVOKE)
+        oidc_g.post(mut router, "/oauth2/register", RT_OIDC_REGISTER)
+        plat_g.get(mut router, "/admin/oidc/clients", RT_ADMIN_OIDC_LIST)
+        plat_g.post(mut router, "/admin/oidc/clients", RT_ADMIN_OIDC_CREATE)
+        plat_g.patch(mut router, "/admin/oidc/clients/{client_id}/lifecycle", RT_ADMIN_OIDC_LIFECYCLE)
+        plat_g.delete(mut router, "/admin/oidc/clients/{client_id}", RT_ADMIN_OIDC_DELETE)
+    }
+
+    // Platform & Portal routes
+    plat_g.get(mut router, "/healthz", RT_HEALTHZ)
+    plat_g.get(mut router, "/health", RT_HEALTH)
+    plat_g.get(mut router, "/ready", RT_READY)
+    plat_g.get(mut router, "/readyz", RT_READYZ)
+    plat_g.get(mut router, "/metrics", RT_METRICS)
+    plat_g.get(mut router, "/.well-known/vaelspire", RT_VAELSPIRE_DISCOVERY)
+    plat_g.get(mut router, "/forward-auth", RT_FORWARD_AUTH)
+    plat_g.post(mut router, "/forward-auth", RT_FORWARD_AUTH_POST)
+    plat_g.get(mut router, "/auth/redirect-check", RT_REDIRECT_CHECK)
+    plat_g.post(mut router, "/admin/alerts/test", RT_ADMIN_ALERTS_TEST)
+    plat_g.get(mut router, "/auth/branding", RT_BRANDING_PUBLIC)
+    plat_g.get(mut router, "/admin/branding", RT_BRANDING_ADMIN_GET)
+    plat_g.put(mut router, "/admin/branding", RT_BRANDING_ADMIN_PUT)
+    plat_g.delete(mut router, "/admin/branding", RT_BRANDING_ADMIN_DELETE)
+    plat_g.get(mut router, "/admin/mail/providers", RT_MAIL_LIST)
+    plat_g.post(mut router, "/admin/mail/providers", RT_MAIL_CREATE)
+    plat_g.delete(mut router, "/admin/mail/providers/{provider_id}", RT_MAIL_DELETE)
+    plat_g.get(mut router, "/portal/me", RT_PORTAL_ME)
+    plat_g.get(mut router, "/portal/apps", RT_PORTAL_APPS)
+    plat_g.get(mut router, "/admin/dashboard", RT_ADMIN_DASHBOARD)
+    plat_g.get(mut router, "/admin/users", RT_ADMIN_USERS_LIST)
+    plat_g.get(mut router, "/admin/users/{user_id}", RT_ADMIN_USERS_GET)
+    plat_g.delete(mut router, "/admin/users/{user_id}", RT_ADMIN_USERS_DELETE)
+    plat_g.post(mut router, "/admin/users/{user_id}/restore", RT_ADMIN_USERS_RESTORE)
+    plat_g.post(mut router, "/admin/forensics/lookup", RT_ADMIN_FORENSICS_LOOKUP)
+    plat_g.get(mut router, "/account/profile", RT_ACCOUNT_PROFILE_GET)
+    plat_g.put(mut router, "/account/profile", RT_ACCOUNT_PROFILE_PUT)
+    plat_g.get(mut router, "/super/tenants", RT_SUPER_TENANTS_LIST)
+    plat_g.post(mut router, "/super/tenants", RT_SUPER_TENANTS_CREATE)
+
+    if cfg.enable_bots {
+        plat_g.get(mut router, "/agent-sessions", RT_AGENT_SESSIONS_LIST)
+        plat_g.post(mut router, "/agent-sessions", RT_AGENT_SESSIONS_CREATE)
+        plat_g.delete(mut router, "/agent-sessions/{id}", RT_AGENT_SESSIONS_REVOKE)
+    }
+
+    if cfg.enable_roles {
+        plat_g.get(mut router, "/admin/rbac/roles", RT_RBAC_ROLES_LIST)
+        plat_g.post(mut router, "/admin/rbac/roles", RT_RBAC_ROLES_CREATE)
+        plat_g.delete(mut router, "/admin/rbac/roles/{role_id}", RT_RBAC_ROLES_DELETE)
+        plat_g.get(mut router, "/admin/rbac/permissions", RT_RBAC_PERMS_LIST)
+        plat_g.post(mut router, "/admin/rbac/permissions", RT_RBAC_PERMS_CREATE)
+        plat_g.post(mut router, "/admin/rbac/roles/{role_id}/permissions/{perm_id}", RT_RBAC_ROLE_GRANT_PERM)
+        plat_g.post(mut router, "/admin/rbac/users/{user_id}/roles/{role_id}", RT_RBAC_USER_ASSIGN_ROLE)
+        plat_g.get(mut router, "/admin/rbac/groups", RT_RBAC_GROUPS_LIST)
+        plat_g.post(mut router, "/admin/rbac/groups", RT_RBAC_GROUPS_CREATE)
+        plat_g.post(mut router, "/admin/rbac/groups/{group_id}/members/{user_id}", RT_RBAC_GROUP_MEMBER_ADD)
+        plat_g.post(mut router, "/admin/rbac/groups/{group_id}/roles/{role_id}", RT_RBAC_GROUP_ASSIGN_ROLE)
+        plat_g.get(mut router, "/admin/rbac/users/{user_id}/effective", RT_RBAC_USER_EFFECTIVE)
+    }
+
+    if cfg.enable_org_portal {
+        plat_g.post(mut router, "/auth/discover", RT_ORG_DISCOVER)
+        plat_g.post(mut router, "/org/portal/scim-tokens", RT_ORG_SCIM_TOKENS_CREATE)
+        plat_g.get(mut router, "/auth/sso/saml/{idp_id}/metadata", RT_SAML_SP_METADATA)
+    }
+
+    if cfg.enable_saml {
+        plat_g.get(mut router, "/saml/metadata", RT_SAML_METADATA)
+    }
+
+    if cfg.enable_scim {
+        plat_g.get(mut router, "/scim/v2/ServiceProviderConfig", RT_SCIM_CONFIG)
+        plat_g.get(mut router, "/scim/v2/Users", RT_SCIM_USERS_LIST)
+        plat_g.get(mut router, "/scim/v2/Groups", RT_SCIM_GROUPS_LIST)
+    }
+
+    if cfg.enable_gdpr {
+        plat_g.get(mut router, "/account/export", RT_GDPR_EXPORT)
+        plat_g.delete(mut router, "/account/erase", RT_GDPR_ERASE_SELF)
+        plat_g.post(mut router, "/admin/gdpr/erase/{user_id}", RT_GDPR_ERASE_ADMIN)
+    }
+
+    if cfg.enable_proxy_apps {
+        plat_g.get(mut router, "/admin/proxy/apps", RT_PROXY_APPS_LIST)
+        plat_g.post(mut router, "/admin/proxy/apps", RT_PROXY_APPS_CREATE)
+        plat_g.delete(mut router, "/admin/proxy/apps/{id}", RT_PROXY_APPS_DELETE)
+    }
+
+    if cfg.routes.ui_mode == .Embedded {
+        root_g.get(mut router, "/", RT_UI_ROOT_REDIRECT)
+    }
+}
+
+pub layer VaelspireApp(cfg: vaelspire.core.VaelspireConfig, fixed_now: u64): neotales.web.WebApp needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+    fn register(mut router: neotales.web.WebRouter) {
+        register_vaelspire_routes(mut router, cfg.clone())
+    }
+
+    fn handle_ctx(mut ctx: neotales.web.Ctx) -> http.Response {
+        let now: u64 = if fixed_now > 0u64 { fixed_now } else { vaelspire.core.now_unix() }
+        let rid = ctx.route_id()
+        if rid >= 100u32 && rid < 200u32 {
+            return handle_auth_route(mut ctx, cfg.clone(), now)
+        }
+        if rid >= 200u32 && rid < 300u32 {
+            return handle_oidc_route(mut ctx, cfg.clone(), now)
+        }
+        if rid >= 300u32 && rid < 700u32 {
+            return handle_platform_route(mut ctx, cfg.clone(), now)
+        }
+        neotales.web.unmatched_ctx_response(ctx)
+    }
+}
+
+pub fn build_web_config(cfg: vaelspire.core.VaelspireConfig) -> neotales.web.WebConfig {
+    neotales.web.WebConfig {
+        csrf: neotales.web.CsrfConfig { secret: cfg.csrf_secret.clone() },
+        cookie_secret: cfg.cookie_secret.clone(),
+    }
+}

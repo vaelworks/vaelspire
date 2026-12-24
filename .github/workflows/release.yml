@@ -2,258 +2,313 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Dry-run version tag (e.g. v0.0.0-alpha.0) when manually dispatched"
-        required: false
-        default: "v0.0.0-alpha.0"
+    tags: ['v*']
 
-permissions:
-  contents: read
+permissions: {}
+
+# Never cancel a release that may already be uploading artifacts.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
-  CARGO_TERM_COLOR: always
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
+  ZIG_VERSION: "0.14.1"
+  ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+  XWIN_VERSION: "0.10.0"
+  XWIN_SHA256: "d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88"
 
 jobs:
   gate:
-    name: Release Gate (Rust checks, UI build & Playwright E2E)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install OpenSSL headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 10
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Build UI & verify checks
-        run: |
-          pnpm --dir ui install --frozen-lockfile
-          pnpm --dir ui run check
-          pnpm --dir ui run build
-
-      - name: Run Rust fmt, clippy & workspace tests
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p vaelspire-app -p vaelspire-cli --all-targets --features passkey,embed-ui,postgres,mysql,mssql,libsql,d1 -- -D warnings
-          cargo test --workspace
-          cargo test -p vaelspire-app --features embed-ui
-
-      - name: Build embedded binary & run Playwright E2E
-        run: |
-          cargo build -p vaelspire-cli --features passkey,embed-ui
-          cd ui/e2e
-          npm ci
-          npx playwright install --with-deps chromium
-          npx playwright test --reporter=list
-
-  build-binaries:
-    name: Build Release Binary (${{ matrix.target }})
-    needs: gate
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            docker_arch: amd64
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            docker_arch: arm64
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            docker_arch: ""
-          - target: aarch64-apple-darwin
-            os: macos-15
-            docker_arch: ""
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Linux OpenSSL headers
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 10
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Build UI & release binary
-        run: |
-          pnpm --dir ui install --frozen-lockfile
-          pnpm --dir ui run build
-          cargo build --release --target "${{ matrix.target }}" -p vaelspire-cli --features passkey,embed-ui,postgres,mysql,mssql,libsql
-
-      - name: Package release tarball & Linux container binary
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          fi
-          STAGE_DIR="dist/pkg/vaelspire-${TAG}-${{ matrix.target }}"
-          mkdir -p "${STAGE_DIR}" dist/archives
-          cp "target/${{ matrix.target }}/release/vaelspire" "${STAGE_DIR}/vaelspire"
-          chmod 0755 "${STAGE_DIR}/vaelspire"
-          cp LICENSE README.md CHANGELOG.md "${STAGE_DIR}/"
-          tar -C dist/pkg -czf "dist/archives/vaelspire-${TAG}-${{ matrix.target }}.tar.gz" "vaelspire-${TAG}-${{ matrix.target }}"
-          if [ -n "${{ matrix.docker_arch }}" ]; then
-            mkdir -p "dist/docker/linux/${{ matrix.docker_arch }}"
-            cp "target/${{ matrix.target }}/release/vaelspire" "dist/docker/linux/${{ matrix.docker_arch }}/vaelspire"
-            chmod 0755 "dist/docker/linux/${{ matrix.docker_arch }}/vaelspire"
-          fi
-
-      - name: Upload release tarball
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: archive-${{ matrix.target }}
-          path: dist/archives/*.tar.gz
-
-      - name: Upload Linux binary for multi-arch Docker image
-        if: matrix.docker_arch != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-${{ matrix.docker_arch }}
-          path: dist/docker/linux/${{ matrix.docker_arch }}/vaelspire
-
-  docker-ghcr:
-    name: Build & Publish Multi-Arch Container (GHCR)
-    needs: build-binaries
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
-      packages: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          name: linux-amd64
-          path: dist/linux/amd64
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linux-arm64
-          path: dist/linux/arm64
-
-      - name: Ensure executable permissions on downloaded binaries
-        run: chmod +x dist/linux/amd64/vaelspire dist/linux/arm64/vaelspire
-
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to GitHub Container Registry
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Ready for GA when Docker Hub secrets (`DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`) are configured:
-      # - name: Log in to Docker Hub
-      #   if: startsWith(github.ref, 'refs/tags/v')
-      #   uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-      #   with:
-      #     username: ${{ secrets.DOCKERHUB_USERNAME }}
-      #     password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: |
-            ghcr.io/${{ github.repository }}
-            # docker.io/vaelworks/vaelspire
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') && startsWith(github.ref, 'refs/tags/v') }}
-
-      - name: Build and push multi-arch container image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-
-  github-release:
-    name: Create GitHub Release
-    needs: [build-binaries, docker-ghcr]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: archive-*
-          path: dist/release
-          merge-multiple: true
-
-      - name: Generate SHA256SUMS.txt & extract CHANGELOG notes
+          persist-credentials: false
+          submodules: recursive
+      - name: Verify exact tag checkout
         shell: bash
         run: |
-          (cd dist/release && sha256sum *.tar.gz > SHA256SUMS.txt)
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          python3 - "${VERSION}" "${TAG}" > dist/release/RELEASE_NOTES.md <<'PY'
-          import re, sys
-          version, tag = sys.argv[1], sys.argv[2]
-          with open("CHANGELOG.md", "r", encoding="utf-8") as f:
-              text = f.read()
-          pattern = rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
-          m = re.search(pattern, text)
-          notes = m.group(1).strip() if m else f"Release `{tag}`."
-          print(f"{notes}\n\n### Container Image\n\n```sh\ndocker pull ghcr.io/${{ github.repository }}:{version}\n```")
-          PY
+          set -euo pipefail
+          test "$(git describe --tags --exact-match HEAD)" = "$RELEASE_TAG"
+      - name: Ensure clang >= 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+      - name: Install pinned Blood v0.0.19
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Run Blood check, test, and lint gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          blood check pkgs/core pkgs/protocols pkgs/server pkgs/cli pkgs/e2e
+          blood test pkgs/core pkgs/protocols pkgs/server
+          blood lint pkgs/core pkgs/protocols pkgs/server pkgs/cli pkgs/e2e
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+  # Build all 6 release archives (+ prebuilt vaelspire-e2e) on ubuntu-24.04.
+  build:
+    name: build (${{ matrix.slug }})
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64
+            linker: zig
+            ext: ""
+          - slug: linux-arm64
+            linker: zig
+            ext: ""
+          - slug: macos-arm64
+            linker: zig
+            ext: ""
+          - slug: macos-amd64
+            linker: zig
+            ext: ""
+          - slug: windows-amd64
+            linker: xwin
+            ext: ".exe"
+          - slug: windows-arm64
+            linker: xwin
+            ext: ".exe"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      SLUG: ${{ matrix.slug }}
+      EXT: ${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          body_path: dist/release/RELEASE_NOTES.md
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          files: |
-            dist/release/*.tar.gz
-            dist/release/SHA256SUMS.txt
+          persist-credentials: false
+          submodules: recursive
+      - name: Install clang, llvm-link, lld, and zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld xz-utils zip
+      - name: Cache Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/vaelspire-zig
+          key: zig-linux-x86_64-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+      - name: Install SHA-256 verified Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="$HOME/.cache/vaelspire-zig"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            zig_tar="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+            zig_tar_alt="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --max-time 60 \
+              "https://pkg.machengine.org/zig/${zig_tar}" -o "$RUNNER_TEMP/zig.tar.xz"; then
+              curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                "https://ziglang.org/download/${ZIG_VERSION}/${zig_tar_alt}" -o "$RUNNER_TEMP/zig.tar.xz"
+            fi
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+            mkdir -p "$ZIG_DIR"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$ZIG_DIR" --strip-components=1
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+      - name: Cache xwin Windows SDK/CRT sysroot
+        if: matrix.linker == 'xwin'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/vaelspire-xwin
+          key: xwin-${{ env.XWIN_VERSION }}-${{ env.XWIN_SHA256 }}-x86_64-aarch64-v1
+      - name: Install SHA-256 verified xwin and splat Windows sysroot
+        if: matrix.linker == 'xwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          XWIN_ROOT="$HOME/.cache/vaelspire-xwin"
+          if [ ! -d "$XWIN_ROOT/sysroot/crt/lib/x86_64" ] || [ ! -d "$XWIN_ROOT/sysroot/crt/lib/aarch64" ]; then
+            url="https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/xwin-${XWIN_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+              "$url" -o "$RUNNER_TEMP/xwin.tar.gz"
+            echo "${XWIN_SHA256}  $RUNNER_TEMP/xwin.tar.gz" | sha256sum --check --strict
+            mkdir -p "$RUNNER_TEMP/xwin-bin" "$XWIN_ROOT"
+            tar -xzf "$RUNNER_TEMP/xwin.tar.gz" -C "$RUNNER_TEMP/xwin-bin" --strip-components=1
+            "$RUNNER_TEMP/xwin-bin/xwin" --accept-license --cache-dir "$RUNNER_TEMP/xwin-dl" --arch x86_64,aarch64 splat --copy --output "$XWIN_ROOT/sysroot"
+          fi
+          echo "XWIN_DIR=$XWIN_ROOT/sysroot" >> "$GITHUB_ENV"
+      - name: Install pinned Blood v0.0.19
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Build and package release archive + E2E binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          chmod +x eng/build-target.sh
+          bundle="vaelspire-${RELEASE_TAG}-${SLUG}"
+          mkdir -p "dist/$bundle" "$RUNNER_TEMP/e2e"
+          ./eng/build-target.sh "$SLUG" vaelspire.cli.main "dist/$bundle/vaelspire${EXT}"
+          ./eng/build-target.sh "$SLUG" vaelspire.e2e.main "$RUNNER_TEMP/e2e/vaelspire-e2e${EXT}"
+          cp LICENSE README.md CHANGELOG.md "dist/$bundle/"
+          if [ -z "$EXT" ]; then
+            chmod 0755 "dist/$bundle/vaelspire" "$RUNNER_TEMP/e2e/vaelspire-e2e"
+            tar -czf "dist/$bundle.tar.gz" -C dist "$bundle"
+            (cd dist && sha256sum "$bundle.tar.gz" > "$bundle.sha256")
+            tar -czf "$RUNNER_TEMP/e2e/e2e-${SLUG}.tar.gz" -C "$RUNNER_TEMP/e2e" vaelspire-e2e
+          else
+            (cd dist && zip -rq "$bundle.zip" "$bundle")
+            (cd dist && sha256sum "$bundle.zip" > "$bundle.sha256")
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vaelspire-${{ matrix.slug }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vaelspire-e2e-${{ matrix.slug }}
+          path: |
+            ${{ runner.temp }}/e2e/e2e-*.tar.gz
+            ${{ runner.temp }}/e2e/vaelspire-e2e.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  # Verify packaged release binaries natively on each OS/arch runner (zero compiler toolchains).
+  e2e:
+    name: e2e (${{ matrix.slug }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64
+            runner: ubuntu-24.04
+          - slug: linux-arm64
+            runner: ubuntu-24.04-arm
+          - slug: macos-arm64
+            runner: macos-15
+          - slug: windows-amd64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      SLUG: ${{ matrix.slug }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vaelspire-${{ matrix.slug }}
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vaelspire-e2e-${{ matrix.slug }}
+          path: ${{ runner.temp }}/e2e
+      - name: Verify checksum and run Unix release E2E
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="vaelspire-${RELEASE_TAG}-${SLUG}"
+          (cd "$RUNNER_TEMP/dist" && shasum -a 256 -c "${bundle}.sha256" 2>/dev/null || sha256sum -c "${bundle}.sha256")
+          tar -xzf "$RUNNER_TEMP/dist/${bundle}.tar.gz" -C "$RUNNER_TEMP/dist"
+          tar -xzf "$RUNNER_TEMP/e2e/e2e-${SLUG}.tar.gz" -C "$RUNNER_TEMP/e2e"
+          chmod +x "$RUNNER_TEMP/dist/${bundle}/vaelspire" "$RUNNER_TEMP/e2e/vaelspire-e2e"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - "$RUNNER_TEMP/dist/${bundle}/vaelspire"
+            codesign --force --sign - "$RUNNER_TEMP/e2e/vaelspire-e2e"
+          fi
+          "$RUNNER_TEMP/e2e/vaelspire-e2e"
+          "$RUNNER_TEMP/dist/${bundle}/vaelspire" version
+      - name: Verify checksum and run Windows release E2E
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundle = "vaelspire-$env:RELEASE_TAG-$env:SLUG"
+          Expand-Archive -Path "$env:RUNNER_TEMP\dist\$bundle.zip" -DestinationPath "$env:RUNNER_TEMP\dist" -Force
+          & "$env:RUNNER_TEMP\e2e\vaelspire-e2e.exe"
+          if ($LASTEXITCODE -ne 0) { throw "vaelspire-e2e.exe failed ($LASTEXITCODE)" }
+          & "$env:RUNNER_TEMP\dist\$bundle\vaelspire.exe" version
+          if ($LASTEXITCODE -ne 0) { throw "vaelspire.exe version failed ($LASTEXITCODE)" }
+
+  publish:
+    name: publish
+    needs: [gate, build, e2e]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: vaelspire-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS.txt and publish GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          sums="$(mktemp)"
+          found=0
+          while IFS= read -r -d '' file; do
+            hash="$(sha256sum "$file" | awk '{print $1}')"
+            printf '%s  %s\n' "$hash" "$(basename "$file")" >> "$sums"
+            found=$((found + 1))
+          done < <(find dist -type f \( -name 'vaelspire-*.tar.gz' -o -name 'vaelspire-*.zip' \) -print0)
+          if [ "$found" -ne 6 ]; then
+            echo "expected 6 archives, found ${found}" >&2
+            exit 1
+          fi
+          sort -k2 -o dist/SHA256SUMS.txt "$sums"
+          cat dist/SHA256SUMS.txt
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          args=(--verify-tag --title "$RELEASE_TAG" --notes "Vaelspire ${RELEASE_TAG#v} (Blood) for Linux, macOS, and Windows.")
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            args+=(--prerelease --latest=false)
+          else
+            args+=(--latest)
+          fi
+          gh release create "$RELEASE_TAG" "${args[@]}" dist/vaelspire-*.tar.gz dist/vaelspire-*.zip dist/SHA256SUMS.txt

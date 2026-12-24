@@ -1,0 +1,140 @@
+namespace vaelspire.server
+
+pub const SESSION_COOKIE_NAME: str = "neotales.session"
+pub const CSRF_COOKIE_NAME: str = "neotales.csrf"
+
+@derive(Eq, Show)
+pub struct Principal {
+    pub user_id: str
+    pub tenant_id: str
+    pub email: str
+    pub session_id: str
+    pub roles: Vec<str>
+    pub permissions: Vec<str>
+    pub via_cookie: bool
+}
+
+pub fn build_auth_engine(cfg: vaelspire.core.VaelspireConfig) -> neotales.auth.AuthEngine {
+    let eng = neotales.auth.AuthEngine.new(
+        cfg.digest_key.clone(),
+        cfg.mfa_key.clone(),
+        cfg.mfa_key_id.clone(),
+    )
+    if cfg.fast_passwords_for_tests {
+        eng.hasher = neotales.auth.PasswordHasher.fast_for_tests()
+    }
+    eng
+}
+
+pub fn ensure_default_tenant(cfg: vaelspire.core.VaelspireConfig, now: u64) -> str needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    let tenants = vaelspire.core.list_tenants()?
+    for t in tenants.view_of() {
+        if t.name == cfg.default_tenant || t.id == cfg.default_tenant {
+            return t.id.clone()
+        }
+    }
+    let eng = build_auth_engine(cfg.clone())
+    let created = try { eng.create_tenant(cfg.default_tenant.clone(), now)? } catch { _ => fail .Db("failed to create default tenant") }
+    created.id
+}
+
+pub fn resolve_tenant_id(ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> str needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    if ctx.header("x-vael-admin-tenant") is .Some(hdr) && !hdr.trim().is_empty() {
+        let target = hdr.trim()
+        let tenants = vaelspire.core.list_tenants()?
+        for t in tenants.view_of() {
+            if t.id == target || t.name == target {
+                return t.id.clone()
+            }
+        }
+        return target
+    }
+    ensure_default_tenant(cfg, now)?
+}
+
+pub fn resolve_principal(ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> Option<Principal> needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+    let eng = build_auth_engine(cfg.clone())
+
+    // 1. X-API-Key header
+    if ctx.header("x-api-key") is .Some(raw_key) && !raw_key.trim().is_empty() {
+        let verified = try { eng.verify_api_key(raw_key.trim(), now)? } catch { _ => return .None }
+        let uid = verified.user_id.clone() ?? verified.service_account_id.clone() ?? ""
+        let email = if !uid.is_empty() {
+            try { vaelspire.core.get_tenant_user(verified.tenant_id.clone(), uid.clone())?.email } catch { _ => "" }
+        } else {
+            ""
+        }
+        let eff = try { vaelspire.core.resolve_effective_access(verified.tenant_id.clone(), uid.clone())? } catch { _ => vaelspire.core.EffectiveAccess { user_id: uid.clone(), tenant_id: verified.tenant_id.clone(), roles: [], permissions: [], groups: [] } }
+        return .Some(Principal {
+            user_id: uid,
+            tenant_id: verified.tenant_id,
+            email,
+            session_id: "",
+            roles: eff.roles,
+            permissions: eff.permissions,
+            via_cookie: false,
+        })
+    }
+
+    // 2. Authorization: Bearer (API key or session token)
+    if ctx.bearer() is .Some(tok) && !tok.is_empty() {
+        if !tok.contains(".") {
+            let api_res = try { eng.verify_api_key(tok.clone(), now)? } catch { _ => {
+                // Fallback: try as session token
+                let sess = try { eng.resolve_session(tok.clone(), now)? } catch { _ => return .None }
+                return .Some(build_session_principal(sess, false))
+            } }
+            let uid = api_res.user_id.clone() ?? api_res.service_account_id.clone() ?? ""
+            let email = try { vaelspire.core.get_tenant_user(api_res.tenant_id.clone(), uid.clone())?.email } catch { _ => "" }
+            let eff = try { vaelspire.core.resolve_effective_access(api_res.tenant_id.clone(), uid.clone())? } catch { _ => vaelspire.core.EffectiveAccess { user_id: uid.clone(), tenant_id: api_res.tenant_id.clone(), roles: [], permissions: [], groups: [] } }
+            return .Some(Principal {
+                user_id: uid,
+                tenant_id: api_res.tenant_id,
+                email,
+                session_id: "",
+                roles: eff.roles,
+                permissions: eff.permissions,
+                via_cookie: false,
+            })
+        }
+    }
+
+    // 3. Session cookie (`neotales.session` or `neotales_auth_session`)
+    let cookie_val: Option<str> = match ctx.cookie(SESSION_COOKIE_NAME) {
+        .Some(v) => .Some(v),
+        .None => ctx.cookie("neotales_auth_session"),
+    }
+    if cookie_val is .Some(raw_sess) && !raw_sess.is_empty() {
+        let sess = try { eng.resolve_session(raw_sess, now)? } catch { _ => return .None }
+        return .Some(build_session_principal(sess, true))
+    }
+
+    .None
+}
+
+priv fn build_session_principal(sess: neotales.auth.Session, via_cookie: bool) -> Principal needs { neotales.db.Db, neotales.auth.AuthStore } {
+    let email = try { vaelspire.core.get_tenant_user(sess.tenant_id.clone(), sess.user_id.clone())?.email } catch { _ => "" }
+    let eff = try { vaelspire.core.resolve_effective_access(sess.tenant_id.clone(), sess.user_id.clone())? } catch { _ => vaelspire.core.EffectiveAccess { user_id: sess.user_id.clone(), tenant_id: sess.tenant_id.clone(), roles: [], permissions: [], groups: [] } }
+    let roles = eff.roles.clone()
+    let auth_access = try { neotales.auth.AuthStore.effective_access(sess.tenant_id.clone(), sess.user_id.clone())? } catch { _ => neotales.auth.EffectiveAccess { roles: [], permissions: [], groups: [] } }
+    for r in auth_access.roles.view_of() {
+        if !roles.contains(r.clone()) { roles.push(r.clone()) }
+    }
+    let perms = eff.permissions.clone()
+    for p in auth_access.permissions.view_of() {
+        if !perms.contains(p.clone()) { perms.push(p.clone()) }
+    }
+    Principal {
+        user_id: sess.user_id.clone(),
+        tenant_id: sess.tenant_id.clone(),
+        email,
+        session_id: sess.id.clone(),
+        roles,
+        permissions: perms,
+        via_cookie,
+    }
+}
+
+pub fn Principal.is_admin(p: Principal) -> bool {
+    p.roles.contains("admin") || p.roles.contains("owner") || p.roles.contains("super_admin")
+}

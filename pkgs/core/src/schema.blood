@@ -1,0 +1,337 @@
+namespace vaelspire.core
+
+// Conditional multi-dialect migration modules for all Vaelspire `vs_*` tables.
+// Every module is independent so enabling additional features never causes
+// checksum drift on the shared `neotales_migrations` ledger.
+
+priv fn q(d: neotales.db.Dialect, ident: str) -> str {
+    match d {
+        .Mysql | .Clickhouse => "`${ident}`",
+        .Mssql => "[${ident}]",
+        _ => "\"${ident}\"",
+    }
+}
+
+priv fn tt(d: neotales.db.Dialect) -> str {
+    match d {
+        .Mssql => "NVARCHAR(MAX)",
+        _ => "TEXT",
+    }
+}
+
+priv fn bt(d: neotales.db.Dialect) -> str {
+    match d {
+        .Sqlite | .D1 | .Libsql => "INTEGER",
+        _ => "BIGINT",
+    }
+}
+
+priv fn tc(d: neotales.db.Dialect, name: str) -> str {
+    "${q(d, name)} ${tt(d)}"
+}
+
+priv fn bc(d: neotales.db.Dialect, name: str) -> str {
+    "${q(d, name)} ${bt(d)}"
+}
+
+priv fn join_s(xs: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(xs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn uq(d: neotales.db.Dialect, cols: Vec<str>) -> str {
+    let qs: Vec<str> = []
+    for c in cols.view_of() {
+        qs.push(q(d, c.clone()))
+    }
+    "UNIQUE (${join_s(qs, ", ")})"
+}
+
+priv fn ct(d: neotales.db.Dialect, table: str, cols: Vec<str>, pk_cols: Vec<str>) -> str {
+    let body = join_s(cols, ", ")
+    let full_body = if pk_cols.is_empty() {
+        body
+    } else {
+        let pqs: Vec<str> = []
+        for c in pk_cols.view_of() {
+            pqs.push(q(d, c.clone()))
+        }
+        "${body}, PRIMARY KEY (${join_s(pqs, ", ")})"
+    }
+    let qt = q(d, table)
+    match d {
+        .Mssql => "IF OBJECT_ID(N'[dbo].[${table}]', N'U') IS NULL CREATE TABLE ${qt} (${full_body})",
+        _ => "CREATE TABLE IF NOT EXISTS ${qt} (${full_body})",
+    }
+}
+
+priv fn build_mod(name: str, sql_fn: (neotales.db.Dialect) -> str) -> neotales.db.MigrationModule {
+    let d_sqlite = "${sql_fn(.Sqlite)};"
+    let d_pg = "${sql_fn(.Postgres)};"
+    let d_mysql = "${sql_fn(.Mysql)};"
+    let d_mssql = "${sql_fn(.Mssql)};"
+    let up = neotales.db.DialectSql.new()
+        .sqlite_family(d_sqlite.clone())
+        .postgres(d_pg)
+        .mysql(d_mysql)
+        .mssql(d_mssql)
+        .default_sql(d_sqlite)
+    let m = neotales.db.DialectMigration.new("${name}_0001", name.clone(), up, .None, false)
+    neotales.db.MigrationModule.new(name.clone(), "${name}-v1", [m])
+}
+
+pub fn oidc_schema_sql(d: neotales.db.Dialect) -> str {
+    let s: Vec<str> = []
+    s.push(ct(d, "vs_oidc_client", [
+        tc(d, "client_id"), tc(d, "tenant_id"), tc(d, "name"), bc(d, "confidential"),
+        tc(d, "secret_digest"), tc(d, "redirect_uris_json"), tc(d, "allowed_scopes_json"),
+        tc(d, "grant_types_json"), bc(d, "require_pkce"), tc(d, "backchannel_logout_uri"),
+        bc(d, "created_at"),
+    ], ["client_id"]))
+    join_s(s, ";\n")
+}
+
+pub fn rbac_schema_sql(d: neotales.db.Dialect) -> str {
+    let s: Vec<str> = []
+    s.push(ct(d, "vs_app_registry", [
+        tc(d, "tenant_id"), tc(d, "app_id"), tc(d, "display_name"), tc(d, "description"),
+        tc(d, "launch_url"), bc(d, "permissions_managed_by_app"), bc(d, "roles_managed_by_app"),
+        bc(d, "last_synced_at"), bc(d, "updated_at"),
+    ], ["tenant_id", "app_id"]))
+    s.push(ct(d, "vs_app_role", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "app_id"), tc(d, "name"),
+        tc(d, "description"), bc(d, "managed_by_app"), bc(d, "created_at"),
+        uq(d, ["tenant_id", "app_id", "name"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_app_permission", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "app_id"), tc(d, "name"),
+        tc(d, "description"), bc(d, "managed_by_app"), bc(d, "created_at"),
+        uq(d, ["tenant_id", "app_id", "name"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_app_role_permission", [
+        tc(d, "role_id"), tc(d, "permission_id"),
+    ], ["role_id", "permission_id"]))
+    s.push(ct(d, "vs_user_role", [
+        tc(d, "tenant_id"), tc(d, "user_id"), tc(d, "role_id"), bc(d, "assigned_at"),
+    ], ["tenant_id", "user_id", "role_id"]))
+    s.push(ct(d, "vs_group", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "name"), tc(d, "description"),
+        bc(d, "created_at"), uq(d, ["tenant_id", "name"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_group_member", [
+        tc(d, "group_id"), tc(d, "user_id"), bc(d, "added_at"),
+    ], ["group_id", "user_id"]))
+    s.push(ct(d, "vs_group_role", [
+        tc(d, "group_id"), tc(d, "role_id"), bc(d, "assigned_at"),
+    ], ["group_id", "role_id"]))
+    join_s(s, ";\n")
+}
+
+pub fn org_schema_sql(d: neotales.db.Dialect) -> str {
+    let s: Vec<str> = []
+    s.push(ct(d, "vs_org_policy", [
+        tc(d, "tenant_id"), tc(d, "email_policy"), bc(d, "session_sliding"),
+        bc(d, "session_idle_secs"), bc(d, "session_absolute_secs"),
+        bc(d, "break_glass_enabled"), bc(d, "updated_at"),
+    ], ["tenant_id"]))
+    s.push(ct(d, "vs_org_domain", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "domain"), tc(d, "txt_token"),
+        bc(d, "verified"), bc(d, "verified_at"), bc(d, "created_at"),
+        uq(d, ["tenant_id", "domain"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_org_idp", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "name"), tc(d, "protocol"),
+        tc(d, "issuer_url"), tc(d, "client_id"), tc(d, "client_secret"),
+        tc(d, "scopes"), tc(d, "domains_json"), tc(d, "claim_mapping_json"),
+        tc(d, "extra_config_json"), bc(d, "enabled"), bc(d, "auto_provision"),
+        bc(d, "created_at"), bc(d, "updated_at"),
+    ], ["id"]))
+    s.push(ct(d, "vs_idp_federation", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "idp_id"), tc(d, "user_id"),
+        tc(d, "external_sub"), bc(d, "created_at"),
+        uq(d, ["idp_id", "external_sub"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_scim_token", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "name"), tc(d, "token_digest"),
+        bc(d, "revoked"), bc(d, "created_at"), uq(d, ["token_digest"]),
+    ], ["id"]))
+    join_s(s, ";\n")
+}
+
+pub fn proxy_schema_sql(d: neotales.db.Dialect) -> str {
+    let s: Vec<str> = []
+    s.push(ct(d, "vs_proxy_app", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "slug"), tc(d, "name"),
+        tc(d, "external_host"), tc(d, "upstream_url"), tc(d, "required_role"),
+        tc(d, "required_permission"), bc(d, "allow_bots"), bc(d, "strip_prefix"),
+        bc(d, "created_at"), uq(d, ["tenant_id", "slug"]),
+    ], ["id"]))
+    join_s(s, ";\n")
+}
+
+pub fn saml_schema_sql(d: neotales.db.Dialect) -> str {
+    let s: Vec<str> = []
+    s.push(ct(d, "vs_saml_sp", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "entity_id"), tc(d, "acs_url"),
+        tc(d, "name"), tc(d, "name_id_format"), tc(d, "attribute_mapping_json"),
+        bc(d, "sign_assertions"), bc(d, "created_at"),
+        uq(d, ["tenant_id", "entity_id"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_saml_cert", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "label"), tc(d, "algorithm"),
+        tc(d, "cert_pem"), tc(d, "key_pem"), tc(d, "fingerprint"),
+        bc(d, "active"), bc(d, "not_after"), bc(d, "created_at"),
+    ], ["id"]))
+    s.push(ct(d, "vs_saml_sp_profile", [
+        tc(d, "idp_id"), tc(d, "tenant_id"), tc(d, "sp_entity_id"),
+        tc(d, "idp_entity_id"), tc(d, "idp_sso_url"), tc(d, "idp_cert_pem"),
+        bc(d, "want_assertions_signed"), bc(d, "updated_at"),
+    ], ["idp_id"]))
+    join_s(s, ";\n")
+}
+
+pub fn bots_schema_sql(d: neotales.db.Dialect) -> str {
+    let s: Vec<str> = []
+    s.push(ct(d, "vs_email_rule", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "kind"), tc(d, "pattern"),
+        tc(d, "reason"), bc(d, "created_at"),
+        uq(d, ["tenant_id", "kind", "pattern"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_bot_policy", [
+        tc(d, "tenant_id"), bc(d, "block_disposable_emails"),
+        bc(d, "require_human_for_signup"), bc(d, "auto_tag_bot_domains"),
+        bc(d, "bot_max_token_ttl_secs"), tc(d, "bot_forbidden_scopes_json"),
+        bc(d, "updated_at"),
+    ], ["tenant_id"]))
+    s.push(ct(d, "vs_user_account_meta", [
+        tc(d, "user_id"), tc(d, "tenant_id"), tc(d, "account_kind"),
+        tc(d, "signal"), tc(d, "owner_user_id"), bc(d, "updated_at"),
+    ], ["user_id"]))
+    s.push(ct(d, "vs_oidc_client_meta", [
+        tc(d, "client_id"), tc(d, "tenant_id"), tc(d, "owner_user_id"),
+        tc(d, "client_kind"), bc(d, "suspended"), tc(d, "suspended_reason"),
+        tc(d, "allowed_resources_json"), bc(d, "allow_token_exchange"),
+        bc(d, "allow_device_flow"), bc(d, "max_session_grant_secs"),
+        bc(d, "dcr_registered"), bc(d, "dcr_expires_at"),
+        tc(d, "jwks_json"), tc(d, "jwks_uri"), bc(d, "updated_at"),
+    ], ["client_id"]))
+    s.push(ct(d, "vs_device_code", [
+        tc(d, "device_code_digest"), tc(d, "user_code"), tc(d, "tenant_id"),
+        tc(d, "client_id"), tc(d, "scope"), tc(d, "resource"),
+        tc(d, "status"), tc(d, "approved_user_id"), bc(d, "interval_secs"),
+        bc(d, "last_poll_at"), bc(d, "expires_at"), bc(d, "created_at"),
+        uq(d, ["user_code"]),
+    ], ["device_code_digest"]))
+    s.push(ct(d, "vs_agent_session_grant", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "user_id"), tc(d, "client_id"),
+        tc(d, "scope"), tc(d, "resource"), bc(d, "revoked"),
+        bc(d, "expires_at"), bc(d, "created_at"),
+    ], ["id"]))
+    s.push(ct(d, "vs_revoked_token", [
+        tc(d, "jti"), tc(d, "tenant_id"), bc(d, "expires_at"), bc(d, "revoked_at"),
+    ], ["jti"]))
+    join_s(s, ";\n")
+}
+
+pub fn profiles_schema_sql(d: neotales.db.Dialect) -> str {
+    let s: Vec<str> = []
+    s.push(ct(d, "vs_user_profile", [
+        tc(d, "user_id"), tc(d, "tenant_id"), tc(d, "display_name"),
+        tc(d, "given_name"), tc(d, "family_name"), tc(d, "locale"),
+        tc(d, "timezone"), tc(d, "avatar_mime"), tc(d, "avatar_b64"),
+        bc(d, "deleted_at"), bc(d, "updated_at"),
+    ], ["user_id"]))
+    s.push(ct(d, "vs_user_email", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "user_id"), tc(d, "email"),
+        bc(d, "verified"), bc(d, "is_primary"), tc(d, "verify_token_digest"),
+        bc(d, "created_at"), uq(d, ["tenant_id", "email"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_user_phone", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "user_id"), tc(d, "phone"),
+        tc(d, "label"), bc(d, "verified"), bc(d, "is_primary"), bc(d, "created_at"),
+    ], ["id"]))
+    s.push(ct(d, "vs_user_address", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "user_id"), tc(d, "label"),
+        tc(d, "street"), tc(d, "city"), tc(d, "region"), tc(d, "postal_code"),
+        tc(d, "country"), bc(d, "is_primary"), bc(d, "created_at"),
+    ], ["id"]))
+    s.push(ct(d, "vs_user_identity", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "user_id"), tc(d, "provider"),
+        tc(d, "subject"), bc(d, "created_at"),
+        uq(d, ["tenant_id", "provider", "subject"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_tenant_profile_policy", [
+        tc(d, "tenant_id"), bc(d, "allow_avatar_upload"), bc(d, "allow_secondary_emails"),
+        bc(d, "allow_phones"), bc(d, "allow_addresses"), bc(d, "inactivity_days"),
+        bc(d, "forensic_hash_enabled"), bc(d, "updated_at"),
+    ], ["tenant_id"]))
+    s.push(ct(d, "vs_forensic_identity_hash", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "user_id"), tc(d, "email_hash"),
+        tc(d, "reason"), bc(d, "recorded_at"),
+    ], ["id"]))
+    s.push(ct(d, "vs_app_icon", [
+        tc(d, "tenant_id"), tc(d, "app_id"), tc(d, "mime"), tc(d, "data_b64"),
+        bc(d, "updated_at"),
+    ], ["tenant_id", "app_id"]))
+    join_s(s, ";\n")
+}
+
+pub fn branding_mail_schema_sql(d: neotales.db.Dialect) -> str {
+    let s: Vec<str> = []
+    s.push(ct(d, "vs_org_branding", [
+        tc(d, "tenant_id"), tc(d, "display_name"), tc(d, "logo_url"),
+        tc(d, "favicon_url"), tc(d, "primary_color"), tc(d, "accent_color"),
+        tc(d, "login_title"), tc(d, "login_subtitle"), tc(d, "custom_css"),
+        bc(d, "updated_at"),
+    ], ["tenant_id"]))
+    s.push(ct(d, "vs_mail_provider", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "name"), tc(d, "kind"),
+        tc(d, "from_address"), tc(d, "from_name"), tc(d, "config_json"),
+        bc(d, "enabled"), bc(d, "is_default"), bc(d, "created_at"),
+        bc(d, "updated_at"),
+    ], ["id"]))
+    join_s(s, ";\n")
+}
+
+pub fn vaelspire_migration_modules(cfg: VaelspireConfig) -> Vec<neotales.db.MigrationModule> {
+    let mods: Vec<neotales.db.MigrationModule> = []
+    mods.push(build_mod("vaelspire_profiles", profiles_schema_sql))
+    mods.push(build_mod("vaelspire_branding_mail", branding_mail_schema_sql))
+    if cfg.enable_oidc {
+        mods.push(build_mod("vaelspire_oidc", oidc_schema_sql))
+    }
+    if cfg.enable_roles {
+        mods.push(build_mod("vaelspire_rbac", rbac_schema_sql))
+    }
+    if cfg.enable_org_portal || cfg.enable_scim {
+        mods.push(build_mod("vaelspire_org", org_schema_sql))
+    }
+    if cfg.enable_proxy_apps {
+        mods.push(build_mod("vaelspire_proxy", proxy_schema_sql))
+    }
+    if cfg.enable_saml {
+        mods.push(build_mod("vaelspire_saml", saml_schema_sql))
+    }
+    if cfg.enable_bots {
+        mods.push(build_mod("vaelspire_bots", bots_schema_sql))
+    }
+    mods
+}
+
+pub fn apply_all_schemas(cfg: VaelspireConfig) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = neotales.db.Db.dialect()
+    let runner = neotales.db.MigrationRunner.new(d)
+    let mods: Vec<neotales.db.MigrationModule> = [neotales.auth.auth_migration_module()]
+    for m in vaelspire_migration_modules(cfg).view_of() {
+        mods.push(m.clone())
+    }
+    let _ = try { runner.apply_modules(mods)? } catch { _ => fail .Db("vaelspire schema failed") }
+}

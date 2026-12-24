@@ -1,0 +1,132 @@
+namespace vaelspire.core
+
+@derive(Eq, Show)
+pub struct MailProvider {
+    pub id: str
+    pub tenant_id: str
+    pub name: str
+    pub kind: str
+    pub from_address: str
+    pub from_name: str
+    pub config_json: str
+    pub enabled: bool
+    pub is_default: bool
+    pub created_at: u64
+    pub updated_at: u64
+}
+
+pub fn validate_mail_provider_kind(kind: str) -> str fails { CoreError } {
+    let k = ascii_lower(kind.trim())
+    if k == "smtp" || k == "resend" || k == "postmark" || k == "mailgun" || k == "ses" || k == "sendgrid" || k == "console" || k == "webhook" {
+        return k
+    }
+    fail .InvalidInput("unsupported mail provider kind: ${kind}")
+}
+
+pub fn list_mail_providers(tenant_id: str) -> Vec<MailProvider> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let sql = "SELECT id, tenant_id, name, kind, from_address, from_name, config_json, enabled, is_default, created_at, updated_at FROM ${qi(d, "vs_mail_provider")?} WHERE tenant_id = ${ph(d, 1u64)} ORDER BY created_at ASC"
+    let rows = db_query(sql, [vtext(tenant_id)])?
+    let out: Vec<MailProvider> = []
+    for row in rows.view_of() {
+        out.push(MailProvider {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            name: rt(row.clone(), "name")?,
+            kind: rt(row.clone(), "kind")?,
+            from_address: rt(row.clone(), "from_address")?,
+            from_name: rt(row.clone(), "from_name")?,
+            config_json: rt(row.clone(), "config_json")?,
+            enabled: rb(row.clone(), "enabled")?,
+            is_default: rb(row.clone(), "is_default")?,
+            created_at: ru(row.clone(), "created_at")?,
+            updated_at: ru(row.clone(), "updated_at")?,
+        })
+    }
+    out
+}
+
+pub fn create_mail_provider(
+    tenant_id: str,
+    name: str,
+    kind: str,
+    from_address: str,
+    from_name: str,
+    config_json: str,
+    enabled: bool,
+    is_default: bool,
+    now: u64,
+) -> MailProvider needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    if name.trim().is_empty() || from_address.trim().is_empty() {
+        fail .InvalidInput("name and from_address are required")
+    }
+    let clean_kind = validate_mail_provider_kind(kind)?
+    let id = new_id()?
+    let d = dialect()
+    if is_default {
+        db_exec("UPDATE ${qi(d, "vs_mail_provider")?} SET is_default = 0 WHERE tenant_id = ${ph(d, 1u64)}", [vtext(tenant_id.clone())])?
+    }
+    let sql = "INSERT INTO ${qi(d, "vs_mail_provider")?} (id, tenant_id, name, kind, from_address, from_name, config_json, enabled, is_default, created_at, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)}, ${ph(d, 8u64)}, ${ph(d, 9u64)}, ${ph(d, 10u64)}, ${ph(d, 11u64)})"
+    db_exec(sql, [
+        vtext(id.clone()),
+        vtext(tenant_id.clone()),
+        vtext(name.clone()),
+        vtext(clean_kind.clone()),
+        vtext(from_address.clone()),
+        vtext(from_name.clone()),
+        vtext(config_json.clone()),
+        vbool(enabled),
+        vbool(is_default),
+        vbig(now),
+        vbig(now),
+    ])?
+    MailProvider {
+        id,
+        tenant_id: tenant_id.clone(),
+        name: name.clone(),
+        kind: clean_kind,
+        from_address: from_address.clone(),
+        from_name: from_name.clone(),
+        config_json: config_json.clone(),
+        enabled,
+        is_default,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub fn delete_mail_provider(tenant_id: str, provider_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let sql = "DELETE FROM ${qi(d, "vs_mail_provider")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}"
+    let n = db_exec_rows(sql, [vtext(tenant_id), vtext(provider_id)])?
+    if n == 0u64 {
+        fail .NotFound("mail provider not found")
+    }
+}
+
+pub fn MailProvider.to_json_redacted(p: MailProvider) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"id\":")
+    std.json.push_str(mut out, p.id.clone())
+    out.push_str(",\"tenant_id\":")
+    std.json.push_str(mut out, p.tenant_id.clone())
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, p.name.clone())
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, p.kind.clone())
+    out.push_str(",\"from_address\":")
+    std.json.push_str(mut out, p.from_address.clone())
+    out.push_str(",\"from_name\":")
+    std.json.push_str(mut out, p.from_name.clone())
+    out.push_str(",\"enabled\":")
+    out.push_str(if p.enabled { "true" } else { "false" })
+    out.push_str(",\"is_default\":")
+    out.push_str(if p.is_default { "true" } else { "false" })
+    out.push_str(",\"created_at\":")
+    out.push_u64(p.created_at)
+    out.push_str(",\"updated_at\":")
+    out.push_u64(p.updated_at)
+    out.push_str("}")
+    try { out.to_str()? } catch { _ => "{}" }
+}

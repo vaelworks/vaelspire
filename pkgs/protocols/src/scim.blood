@@ -1,0 +1,88 @@
+namespace vaelspire.protocols
+
+pub fn scim_service_provider_config_json() -> str {
+    "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig\"],\"patch\":{\"supported\":true},\"bulk\":{\"supported\":false,\"maxOperations\":0,\"maxPayloadSize\":0},\"filter\":{\"supported\":true,\"maxResults\":200},\"changePassword\":{\"supported\":false},\"sort\":{\"supported\":false},\"etag\":{\"supported\":false},\"authenticationSchemes\":[{\"type\":\"oauthbearertoken\",\"name\":\"OAuth Bearer Token\",\"description\":\"Bearer token issued via /org/portal/scim-tokens\"}]}"
+}
+
+pub fn scim_user_json(id: str, email: str, active: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":")
+    std.json.push_str(mut out, id)
+    out.push_str(",\"userName\":")
+    std.json.push_str(mut out, email.clone())
+    out.push_str(",\"active\":")
+    out.push_str(if active { "true" } else { "false" })
+    out.push_str(",\"emails\":[{\"value\":")
+    std.json.push_str(mut out, email)
+    out.push_str(",\"primary\":true}]}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+pub fn scim_list_users_json(tenant_id: str, filter_username: Option<str>) -> str needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let users = vaelspire.core.list_tenant_users(tenant_id, 200u64, 0u64)?
+    let matched: Vec<vaelspire.core.AdminUserSummary> = []
+    for u in users.view_of() {
+        match filter_username.clone() {
+            .Some(target) => {
+                if vaelspire.core.ascii_lower(u.email.clone()) == vaelspire.core.ascii_lower(target) {
+                    matched.push(u.clone())
+                }
+            }
+            .None => matched.push(u.clone()),
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"],\"totalResults\":")
+    out.push_u64(matched.len())
+    out.push_str(",\"startIndex\":1,\"itemsPerPage\":")
+    out.push_u64(matched.len())
+    out.push_str(",\"Resources\":[")
+    let i = 0u64
+    while i < matched.len() {
+        if i > 0u64 { out.push_str(",") }
+        let u = matched[i].clone()
+        out.push_str(scim_user_json(u.id, u.email, !u.disabled))
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+pub fn scim_group_json(id: str, display_name: str, member_ids: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:Group\"],\"id\":")
+    std.json.push_str(mut out, id)
+    out.push_str(",\"displayName\":")
+    std.json.push_str(mut out, display_name)
+    out.push_str(",\"members\":[")
+    let i = 0u64
+    while i < member_ids.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("{\"value\":")
+        std.json.push_str(mut out, member_ids[i].clone())
+        out.push_str("}")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{}" }
+}
+
+pub fn scim_list_groups_json(tenant_id: str) -> str needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let groups = vaelspire.core.list_groups(tenant_id)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"],\"totalResults\":")
+    out.push_u64(groups.len())
+    out.push_str(",\"startIndex\":1,\"itemsPerPage\":")
+    out.push_u64(groups.len())
+    out.push_str(",\"Resources\":[")
+    let i = 0u64
+    while i < groups.len() {
+        if i > 0u64 { out.push_str(",") }
+        let g = groups[i].clone()
+        let members = vaelspire.core.list_group_members(g.id.clone())?
+        out.push_str(scim_group_json(g.id, g.name, members))
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{}" }
+}

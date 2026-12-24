@@ -1,0 +1,222 @@
+namespace vaelspire.core
+
+test "config normalization, route description, and redaction" {
+    assert normalize_prefix("") == ""
+    assert normalize_prefix("/") == ""
+    assert normalize_prefix(" /auth/ ") == "/auth"
+    assert normalize_prefix("identity/v1/") == "/identity/v1"
+    assert join_route_path("", "/sign-in") == "/sign-in"
+    assert join_route_path("/auth", "/sign-in") == "/auth/sign-in"
+    assert join_route_path("/auth/", "session") == "/auth/session"
+
+    let rc = RouteConfig { auth_prefix: "/auth", oidc_prefix: "/oidc", api_prefix: "/api", ui_prefix: "/console", ui_mode: .Embedded }
+    let routes = rc.describe_routes(true, true, true, true, true, true)
+    assert routes.len() > 25u64
+
+    let cfg = VaelspireConfig.for_testing()
+    cfg.database_url = "postgres://admin:supersecret@db.internal:5432/vaelspire"
+    let dumped = cfg.dump_redacted_json()
+    assert dumped.contains("[REDACTED]")
+    assert !dumped.contains("supersecret")
+    assert !dumped.contains("vaelspire-test-app-key")
+}
+
+test "security CIDR, SSRF, safe redirect, client IP, and anomaly detector" {
+    let cidr = Ipv4Cidr.parse("10.0.0.0/8") ?? Ipv4Cidr { network: 0u32, mask: 0u32, prefix_len: 0u8 }
+    assert cidr.contains("10.42.1.5")
+    assert !cidr.contains("192.168.1.1")
+
+    let ok_pub = try validate_outbound_url("https://idp.example.com/.well-known/openid-configuration", false, false)
+    assert ok_pub.is_ok()
+    let bad_http = try validate_outbound_url("http://idp.example.com/token", false, false)
+    assert bad_http.is_err()
+    let bad_local = try validate_outbound_url("https://localhost:8443/cb", false, false)
+    assert bad_local.is_err()
+    let bad_meta = try validate_outbound_url("https://169.254.169.254/latest/meta-data", false, false)
+    assert bad_meta.is_err()
+    let bad_priv = try validate_outbound_url("https://10.0.0.1/internal", false, false)
+    assert bad_priv.is_err()
+
+    assert is_safe_relative_redirect("/dashboard?tab=1")
+    assert !is_safe_relative_redirect("//evil.com/phish")
+    assert !is_safe_relative_redirect("https://evil.com")
+    assert !is_safe_relative_redirect("/ok\r\nSet-Cookie: x=1")
+
+    let ip = resolve_client_ip(.XForwardedFor, "10.0.0.5", .Some("203.0.113.9, 10.0.0.2"), .None, .None, [cidr])
+    assert ip == "203.0.113.9"
+    let untrusted = resolve_client_ip(.XForwardedFor, "198.51.100.1", .Some("203.0.113.9"), .None, .None, [cidr])
+    assert untrusted == "198.51.100.1"
+
+    let det = AnomalyDetector.new(3u64, 60u64)
+    assert !det.record_failure("ip:1.2.3.4", 100u64)
+    assert !det.record_failure("ip:1.2.3.4", 110u64)
+    assert det.record_failure("ip:1.2.3.4", 120u64)
+    det.reset("ip:1.2.3.4")
+    assert !det.record_failure("ip:1.2.3.4", 130u64)
+}
+
+test "metrics prometheus rendering and claim mapping" {
+    let m = VaelspireMetrics.new()
+    m.record_request()
+    m.record_sign_in(true)
+    m.record_sign_in(false)
+    m.record_oidc_token()
+    m.record_forward_auth(true)
+    m.record_saml_assertion()
+    m.record_scim_request()
+    let prom = m.render_prometheus()
+    assert prom.contains("vaelspire_requests_total 1")
+    assert prom.contains("vaelspire_auth_sign_ins_total 1")
+    assert prom.contains("vaelspire_auth_failures_total 1")
+    assert prom.contains("vaelspire_oidc_tokens_issued_total 1")
+    assert prom.contains("vaelspire_saml_assertions_total 1")
+    assert prom.contains("vaelspire_scim_requests_total 1")
+
+    let claims: Map<str, Vec<str>> = Map.new()
+    claims.insert("groups", ["eng-platform", "all-staff"])
+    claims.insert("email", ["ada@acme.com"])
+    let rules: Vec<ClaimRule> = [
+        ClaimRule { source_claim: "groups", op: "prefix", match_value: "eng-", target_role: "engineer", target_group: "engineering" },
+        ClaimRule { source_claim: "email", op: "suffix", match_value: "@acme.com", target_role: "employee", target_group: "" },
+    ]
+    let res = evaluate_claim_mapping(claims, rules)
+    assert res.matched_rules == 2u64
+    assert res.roles.contains("engineer")
+    assert res.roles.contains("employee")
+    assert res.groups.contains("engineering")
+}
+
+test "media validation and alerts severity parsing" {
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8]
+    assert validate_image_upload(png.view_of(), MAX_AVATAR_BYTES)? == "image/png"
+    let bad: Vec<u8> = [0x3Cu8, 0x73u8, 0x63u8, 0x72u8]
+    let res = try validate_image_upload(bad.view_of(), MAX_AVATAR_BYTES)
+    assert res.is_err()
+
+    assert parse_alert_severity("WARN")? == "warn"
+    assert parse_alert_severity("critical")? == "critical"
+    let bad_sev = try parse_alert_severity("bogus")
+    assert bad_sev.is_err()
+}
+
+test "sqlite schema, branding, mail, rbac, bots, org, proxy, profiles, gdpr, and portal" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+    } {
+        let res = try {
+            let now = 1_700_000_000u64
+            let cfg = VaelspireConfig.for_testing()
+            apply_all_schemas(cfg.clone())?
+            let engine = neotales.auth.AuthEngine.new(
+                cfg.digest_key.clone(),
+                cfg.mfa_key.clone(),
+                cfg.mfa_key_id.clone(),
+            )
+            engine.hasher = neotales.auth.PasswordHasher.fast_for_tests()
+            let tenant = engine.create_tenant("Acme", now)?
+            let user = engine.register(tenant.id.clone(), "ada@acme.com", "CorrectHorseBattery1!", now)?
+
+            // Branding
+            let br = get_branding(tenant.id.clone())?
+            assert br.display_name == "Vaelspire"
+            br.display_name = "Acme Identity"
+            let saved_br = update_branding(br, now)?
+            assert saved_br.display_name == "Acme Identity"
+            assert get_branding(tenant.id.clone())?.display_name == "Acme Identity"
+            reset_branding(tenant.id.clone())?
+            assert get_branding(tenant.id.clone())?.display_name == "Vaelspire"
+
+            // Mail providers
+            let mp = create_mail_provider(tenant.id.clone(), "Primary SMTP", "smtp", "auth@acme.com", "Acme Auth", "{}", true, true, now)?
+            assert list_mail_providers(tenant.id.clone())?.len() == 1u64
+            delete_mail_provider(tenant.id.clone(), mp.id)?
+            assert list_mail_providers(tenant.id.clone())?.is_empty()
+
+            // RBAC + Groups + App Sync + Effective Access
+            let role = create_role(tenant.id.clone(), "", "ops", "Operations", false, now)?
+            let perm = create_permission(tenant.id.clone(), "", "deploy:prod", "Deploy prod", false, now)?
+            grant_permission_to_role(role.id.clone(), perm.id.clone())?
+            let grp = create_group(tenant.id.clone(), "sre", "Site Reliability", now)?
+            add_group_member(grp.id.clone(), user.id.clone(), now)?
+            assign_role_to_group(grp.id.clone(), role.id.clone(), now)?
+            let synced = sync_app_rbac(tenant.id.clone(), "billing", "Billing App", "Invoices", "https://billing.acme.com", ["invoice:read", "invoice:write"], ["billing-admin"], now)?
+            assert synced.app_id == "billing"
+            let eff = resolve_effective_access(tenant.id.clone(), user.id.clone())?
+            assert eff.roles.contains("ops")
+            assert eff.permissions.contains("deploy:prod")
+            assert eff.groups.contains("sre")
+
+            // Bots & email rules
+            let rule = create_email_rule(tenant.id.clone(), "block_domain", "spam.invalid", "No spam", now)?
+            let blocked = try check_email_allowed(tenant.id.clone(), "bot@spam.invalid")
+            assert blocked.is_err()
+            check_email_allowed(tenant.id.clone(), "ada@acme.com")?
+            delete_email_rule(tenant.id.clone(), rule.id)?
+            let bp = load_bot_policy(tenant.id.clone())?
+            bp.block_disposable_emails = true
+            let _ = save_bot_policy(bp, now)?
+            let _ = set_user_account_kind(tenant.id.clone(), user.id.clone(), .Bot, "manual", "", now)?
+            assert list_bot_users(tenant.id.clone())?.len() == 1u64
+
+            // Org policy, domains, IdPs, SCIM token, HRD
+            let op = load_org_policy(tenant.id.clone())?
+            op.email_policy = .VerifiedDomainsOnly
+            let _ = save_org_policy(op, now)?
+            let dom = add_org_domain(tenant.id.clone(), "acme.com", now)?
+            assert !dom.verified
+            mark_org_domain_verified(tenant.id.clone(), dom.id.clone(), now)?
+            let idp = create_org_idp(tenant.id.clone(), "Okta", "oidc", "https://okta.acme.com", "cid", "csec", "openid email", "[\"acme.com\"]", "[]", "{}", true, true, now)?
+            let hrd = discover_home_realm(tenant.id.clone(), "ada@acme.com")?
+            assert hrd.action == "sso"
+            assert hrd.idp_id == idp.id
+            let (_, scim_raw) = create_scim_token(tenant.id.clone(), "Okta SCIM", cfg.digest_key.view_of(), now)?
+            assert verify_scim_token(scim_raw, cfg.digest_key.view_of())? == .Some(tenant.id.clone())
+
+            // Proxy apps
+            let papp = create_proxy_app(tenant.id.clone(), "grafana", "Grafana", "grafana.acme.com", "http://127.0.0.1:3000", "ops", "", false, true, now)?
+            assert find_proxy_app_by_slug(tenant.id.clone(), "grafana")?.is_some()
+            assert find_proxy_app_by_host(tenant.id.clone(), "grafana.acme.com")?.is_some()
+            delete_proxy_app(tenant.id.clone(), papp.id)?
+
+            // Profiles, secondary emails, phones, addresses, soft-delete & restore
+            let prof = get_user_profile(tenant.id.clone(), user.id.clone())?
+            prof.display_name = "Ada Lovelace"
+            let _ = save_user_profile(prof, now)?
+            let (_, ver_tok) = add_user_email(tenant.id.clone(), user.id.clone(), "ada.alt@acme.com", cfg.digest_key.view_of(), now)?
+            let verified_em = verify_user_email(tenant.id.clone(), ver_tok, cfg.digest_key.view_of())?
+            assert verified_em.verified
+            let _ = add_user_phone(tenant.id.clone(), user.id.clone(), "+1-555-0100", "work", now)?
+            let _ = add_user_address(tenant.id.clone(), user.id.clone(), "hq", "123 Forge Way", "Austin", "TX", "78701", "US", now)?
+
+            // Portal dashboard & users
+            let dash = get_admin_dashboard(tenant.id.clone(), now)?
+            assert dash.users_total == 1u64
+            assert list_tenant_users(tenant.id.clone(), 10u64, 0u64)?.len() == 1u64
+            assert list_tenants()?.len() == 1u64
+
+            // GDPR export & erasure + forensic lookup
+            let exp = build_user_export_json(tenant.id.clone(), user.id.clone(), now)?
+            assert exp.contains("Ada Lovelace")
+            assert exp.contains("ada@acme.com")
+            let erased = erase_user_gdpr(tenant.id.clone(), user.id.clone(), cfg.digest_key.view_of(), now)?
+            assert erased.contains("erased")
+            let forensic = forensic_lookup_email(tenant.id.clone(), "ada@acme.com", cfg.digest_key.view_of())?
+            assert forensic.len() == 1u64
+            assert forensic[0u64].user_id == user.id
+            "ok"
+        } catch {
+            CoreError.Db(m) => "core.db: ${m}",
+            CoreError.NotFound(m) => "core.not_found: ${m}",
+            CoreError.InvalidInput(m) => "core.invalid: ${m}",
+            CoreError.Forbidden(m) => "core.forbidden: ${m}",
+            CoreError.Crypto(m) => "core.crypto: ${m}",
+            _ => "other_error",
+        }
+        assert res == "ok"
+    }
+}

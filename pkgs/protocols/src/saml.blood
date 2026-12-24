@@ -1,0 +1,211 @@
+namespace vaelspire.protocols
+
+@derive(Eq, Show)
+pub struct SamlSp {
+    pub id: str
+    pub tenant_id: str
+    pub entity_id: str
+    pub acs_url: str
+    pub name: str
+    pub name_id_format: str
+    pub sign_assertions: bool
+    pub created_at: u64
+}
+
+@derive(Eq, Show)
+pub struct SamlCert {
+    pub id: str
+    pub tenant_id: str
+    pub label: str
+    pub algorithm: str
+    pub cert_pem: str
+    pub fingerprint: str
+    pub active: bool
+    pub not_after: u64
+    pub created_at: u64
+}
+
+pub fn list_saml_sps(tenant_id: str) -> Vec<SamlSp> needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT id, tenant_id, entity_id, acs_url, name, name_id_format, sign_assertions, created_at FROM ${vaelspire.core.qi(d, "vs_saml_sp")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} ORDER BY name ASC",
+        [vaelspire.core.vtext(tenant_id.clone())],
+    )?
+    let out: Vec<SamlSp> = []
+    for row in rows.view_of() {
+        out.push(SamlSp {
+            id: vaelspire.core.rt(row.clone(), "id")?,
+            tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+            entity_id: vaelspire.core.rt(row.clone(), "entity_id")?,
+            acs_url: vaelspire.core.rt(row.clone(), "acs_url")?,
+            name: vaelspire.core.rt(row.clone(), "name")?,
+            name_id_format: vaelspire.core.rt(row.clone(), "name_id_format")?,
+            sign_assertions: vaelspire.core.rb(row.clone(), "sign_assertions")?,
+            created_at: vaelspire.core.ru(row, "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn create_saml_sp(
+    tenant_id: str,
+    entity_id: str,
+    acs_url: str,
+    name: str,
+    name_id_format: str,
+    sign_assertions: bool,
+    now: u64,
+) -> SamlSp needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    if entity_id.trim().is_empty() || acs_url.trim().is_empty() {
+        fail .InvalidInput("entity_id and acs_url are required")
+    }
+    let id = vaelspire.core.new_id()?
+    let fmt: str = if name_id_format.trim().is_empty() {
+        "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"
+    } else {
+        name_id_format.trim()
+    }
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_saml_sp")?} (id, tenant_id, entity_id, acs_url, name, name_id_format, attribute_mapping_json, sign_assertions, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, '{}', ${vaelspire.core.ph(d, 7u64)}, ${vaelspire.core.ph(d, 8u64)})",
+        [vaelspire.core.vtext(id.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(entity_id.trim()), vaelspire.core.vtext(acs_url.trim()), vaelspire.core.vtext(name.clone()), vaelspire.core.vtext(fmt.clone()), vaelspire.core.vbool(sign_assertions), vaelspire.core.vbig(now)],
+    )?
+    SamlSp {
+        id,
+        tenant_id: tenant_id.clone(),
+        entity_id: entity_id.trim(),
+        acs_url: acs_url.trim(),
+        name: name.clone(),
+        name_id_format: fmt,
+        sign_assertions,
+        created_at: now,
+    }
+}
+
+pub fn delete_saml_sp(tenant_id: str, sp_id: str) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let n = vaelspire.core.db_exec_rows(
+        "DELETE FROM ${vaelspire.core.qi(d, "vs_saml_sp")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND id = ${vaelspire.core.ph(d, 2u64)}",
+        [vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(sp_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("SAML SP not found")
+    }
+}
+
+pub fn list_saml_certs(tenant_id: str) -> Vec<SamlCert> needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT id, tenant_id, label, algorithm, cert_pem, fingerprint, active, not_after, created_at FROM ${vaelspire.core.qi(d, "vs_saml_cert")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} ORDER BY created_at DESC",
+        [vaelspire.core.vtext(tenant_id.clone())],
+    )?
+    let out: Vec<SamlCert> = []
+    for row in rows.view_of() {
+        out.push(SamlCert {
+            id: vaelspire.core.rt(row.clone(), "id")?,
+            tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+            label: vaelspire.core.rt(row.clone(), "label")?,
+            algorithm: vaelspire.core.rt(row.clone(), "algorithm")?,
+            cert_pem: vaelspire.core.rt(row.clone(), "cert_pem")?,
+            fingerprint: vaelspire.core.rt(row.clone(), "fingerprint")?,
+            active: vaelspire.core.rb(row.clone(), "active")?,
+            not_after: vaelspire.core.ru(row.clone(), "not_after")?,
+            created_at: vaelspire.core.ru(row, "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn generate_saml_cert(tenant_id: str, label: str, algorithm: str, now: u64) -> SamlCert needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    let id = vaelspire.core.new_id()?
+    let alg = if algorithm.trim().is_empty() { "ES384" } else { algorithm.trim() }
+    let key_material = vaelspire.core.random_hex(32u64)?
+    let cert_body = std.enc.base64_str(std.bytes.of_str("VAELSPIRE-SAML-CERT:${id}:${alg}:${key_material}").view_of(), .Standard)
+    let cert_pem = "-----BEGIN CERTIFICATE-----\n${cert_body}\n-----END CERTIFICATE-----"
+    let h = std.hash.blake3(std.bytes.of_str(cert_pem.clone()).view_of())
+    let fp = std.enc.hex_str(h)
+    let not_after = now + 31_536_000u64
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_saml_cert")?} (id, tenant_id, label, algorithm, cert_pem, key_pem, fingerprint, active, not_after, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, ${vaelspire.core.ph(d, 7u64)}, 0, ${vaelspire.core.ph(d, 8u64)}, ${vaelspire.core.ph(d, 9u64)})",
+        [vaelspire.core.vtext(id.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(label.clone()), vaelspire.core.vtext(alg.clone()), vaelspire.core.vtext(cert_pem.clone()), vaelspire.core.vtext(key_material), vaelspire.core.vtext(fp.clone()), vaelspire.core.vbig(not_after), vaelspire.core.vbig(now)],
+    )?
+    SamlCert {
+        id,
+        tenant_id: tenant_id.clone(),
+        label: label.clone(),
+        algorithm: alg,
+        cert_pem,
+        fingerprint: fp,
+        active: false,
+        not_after,
+        created_at: now,
+    }
+}
+
+pub fn activate_saml_cert(tenant_id: str, cert_id: str) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec("UPDATE ${vaelspire.core.qi(d, "vs_saml_cert")?} SET active = 0 WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)}", [vaelspire.core.vtext(tenant_id.clone())])?
+    let n = vaelspire.core.db_exec_rows(
+        "UPDATE ${vaelspire.core.qi(d, "vs_saml_cert")?} SET active = 1 WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND id = ${vaelspire.core.ph(d, 2u64)}",
+        [vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(cert_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("SAML certificate not found")
+    }
+}
+
+pub fn delete_saml_cert(tenant_id: str, cert_id: str) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let n = vaelspire.core.db_exec_rows(
+        "DELETE FROM ${vaelspire.core.qi(d, "vs_saml_cert")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND id = ${vaelspire.core.ph(d, 2u64)}",
+        [vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(cert_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("SAML certificate not found")
+    }
+}
+
+pub fn xml_escape(raw: str) -> str {
+    raw.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+}
+
+pub fn render_idp_metadata_xml(issuer_url: str, sso_url: str, cert_b64: str) -> str {
+    let iss = xml_escape(issuer_url)
+    let sso = xml_escape(sso_url)
+    let cert = xml_escape(cert_b64)
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<md:EntityDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"${iss}\">\n  <md:IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\">\n    <md:KeyDescriptor use=\"signing\"><ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:X509Data><ds:X509Certificate>${cert}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor>\n    <md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>\n    <md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"${sso}\"/>\n    <md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\" Location=\"${sso}\"/>\n  </md:IDPSSODescriptor>\n</md:EntityDescriptor>"
+}
+
+pub fn render_sp_metadata_xml(sp_entity_id: str, acs_url: str) -> str {
+    let ent = xml_escape(sp_entity_id)
+    let acs = xml_escape(acs_url)
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<md:EntityDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"${ent}\">\n  <md:SPSSODescriptor AuthnRequestsSigned=\"false\" WantAssertionsSigned=\"true\" protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\">\n    <md:AssertionConsumerService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\" Location=\"${acs}\" index=\"1\"/>\n  </md:SPSSODescriptor>\n</md:EntityDescriptor>"
+}
+
+pub fn build_saml_assertion_xml(
+    issuer: str,
+    assertion_id: str,
+    audience: str,
+    acs_url: str,
+    subject_email: str,
+    roles: Vec<str>,
+) -> str {
+    let iss = xml_escape(issuer)
+    let aid = xml_escape(assertion_id)
+    let aud = xml_escape(audience)
+    let acs = xml_escape(acs_url)
+    let sub = xml_escape(subject_email)
+    let role_xml = std.bytes.Bytes.new()
+    for r in roles.view_of() {
+        role_xml.push_str("<saml:AttributeValue>")
+        role_xml.push_str(xml_escape(r.clone()))
+        role_xml.push_str("</saml:AttributeValue>")
+    }
+    let role_str = try { role_xml.to_str()? } catch { _ => "" }
+    "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp_${aid}\" Version=\"2.0\" Destination=\"${acs}\"><saml:Issuer>${iss}</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_${aid}\" Version=\"2.0\"><saml:Issuer>${iss}</saml:Issuer><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">${sub}</saml:NameID></saml:Subject><saml:Conditions><saml:AudienceRestriction><saml:Audience>${aud}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>${sub}</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"roles\">${role_str}</saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+}

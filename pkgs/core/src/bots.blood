@@ -1,0 +1,269 @@
+namespace vaelspire.core
+
+@derive(Copy, Eq, Show)
+pub enum AccountKind {
+    Human
+    Bot
+    ServiceAccount
+}
+
+pub fn AccountKind.as_str(k: AccountKind) -> str {
+    match k {
+        .Human => "human",
+        .Bot => "bot",
+        .ServiceAccount => "service_account",
+    }
+}
+
+pub fn AccountKind.parse(raw: str) -> Option<AccountKind> {
+    let s = ascii_lower(raw.trim())
+    if s == "human" { return .Some(.Human) }
+    if s == "bot" { return .Some(.Bot) }
+    if s == "service_account" || s == "service-account" { return .Some(.ServiceAccount) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct EmailRule {
+    pub id: str
+    pub tenant_id: str
+    pub kind: str
+    pub pattern: str
+    pub reason: str
+    pub created_at: u64
+}
+
+@derive(Eq, Show)
+pub struct BotPolicy {
+    pub tenant_id: str
+    pub block_disposable_emails: bool = false
+    pub require_human_for_signup: bool = false
+    pub auto_tag_bot_domains: bool = true
+    pub bot_max_token_ttl_secs: u64 = 3600u64
+    pub bot_forbidden_scopes_json: str = "[\"admin\",\"super_admin\"]"
+    pub updated_at: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct UserAccountMeta {
+    pub user_id: str
+    pub tenant_id: str
+    pub account_kind: AccountKind
+    pub signal: str
+    pub owner_user_id: str
+    pub updated_at: u64
+}
+
+@derive(Eq, Show, Copy)
+pub struct CleanupSummary {
+    pub expired_dcr_clients: u64
+    pub expired_device_codes: u64
+    pub expired_agent_grants: u64
+    pub expired_revoked_tokens: u64
+}
+
+pub fn list_email_rules(tenant_id: str) -> Vec<EmailRule> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, kind, pattern, reason, created_at FROM ${qi(d, "vs_email_rule")?} WHERE tenant_id = ${ph(d, 1u64)} OR tenant_id = '' ORDER BY created_at ASC",
+        [vtext(tenant_id.clone())],
+    )?
+    let out: Vec<EmailRule> = []
+    for row in rows.view_of() {
+        out.push(EmailRule {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            kind: rt(row.clone(), "kind")?,
+            pattern: rt(row.clone(), "pattern")?,
+            reason: rt(row.clone(), "reason")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn create_email_rule(
+    tenant_id: str,
+    kind: str,
+    pattern: str,
+    reason: str,
+    now: u64,
+) -> EmailRule needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let k = ascii_lower(kind.trim())
+    if k != "block_domain" && k != "block_email" && k != "allow_domain" && k != "bot_domain" {
+        fail .InvalidInput("invalid email rule kind: ${kind}")
+    }
+    let pat = ascii_lower(pattern.trim())
+    if pat.is_empty() {
+        fail .InvalidInput("pattern is required")
+    }
+    let id = new_id()?
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_email_rule")?} (id, tenant_id, kind, pattern, reason, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(k.clone()), vtext(pat.clone()), vtext(reason.clone()), vbig(now)],
+    )?
+    EmailRule { id, tenant_id: tenant_id.clone(), kind: k, pattern: pat, reason: reason.clone(), created_at: now }
+}
+
+pub fn delete_email_rule(tenant_id: str, rule_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let n = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_email_rule")?} WHERE (tenant_id = ${ph(d, 1u64)} OR tenant_id = '') AND id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(rule_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("email rule not found")
+    }
+}
+
+pub fn email_domain(email: str) -> str {
+    let lower = ascii_lower(email.trim())
+    let at = try { lower.find("@")? } catch { _ => return "" }
+    "${lower[(at + 1u64)..lower.len()]}"
+}
+
+pub fn check_email_allowed(tenant_id: str, email: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let lower = ascii_lower(email.trim())
+    let dom = email_domain(lower.clone())
+    let rules = list_email_rules(tenant_id)?
+    for rule in rules.view_of() {
+        if rule.kind == "block_email" && rule.pattern == lower {
+            fail .Forbidden("email address is blocked by policy")
+        }
+        if rule.kind == "block_domain" && (dom == rule.pattern || dom.ends_with(".${rule.pattern}")) {
+            fail .Forbidden("email domain is blocked by policy")
+        }
+    }
+}
+
+pub fn load_bot_policy(tenant_id: str) -> BotPolicy needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT block_disposable_emails, require_human_for_signup, auto_tag_bot_domains, bot_max_token_ttl_secs, bot_forbidden_scopes_json, updated_at FROM ${qi(d, "vs_bot_policy")?} WHERE tenant_id = ${ph(d, 1u64)}",
+        [vtext(tenant_id.clone())],
+    )?
+    if rows.is_empty() {
+        return BotPolicy { tenant_id: tenant_id.clone() }
+    }
+    let row = rows[0u64].clone()
+    BotPolicy {
+        tenant_id: tenant_id.clone(),
+        block_disposable_emails: rb(row.clone(), "block_disposable_emails")?,
+        require_human_for_signup: rb(row.clone(), "require_human_for_signup")?,
+        auto_tag_bot_domains: rb(row.clone(), "auto_tag_bot_domains")?,
+        bot_max_token_ttl_secs: ru(row.clone(), "bot_max_token_ttl_secs")?,
+        bot_forbidden_scopes_json: rt(row.clone(), "bot_forbidden_scopes_json")?,
+        updated_at: ru(row, "updated_at")?,
+    }
+}
+
+pub fn save_bot_policy(p: BotPolicy, now: u64) -> BotPolicy needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec("DELETE FROM ${qi(d, "vs_bot_policy")?} WHERE tenant_id = ${ph(d, 1u64)}", [vtext(p.tenant_id.clone())])?
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_bot_policy")?} (tenant_id, block_disposable_emails, require_human_for_signup, auto_tag_bot_domains, bot_max_token_ttl_secs, bot_forbidden_scopes_json, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)})",
+        [
+            vtext(p.tenant_id.clone()),
+            vbool(p.block_disposable_emails),
+            vbool(p.require_human_for_signup),
+            vbool(p.auto_tag_bot_domains),
+            vbig(p.bot_max_token_ttl_secs),
+            vtext(p.bot_forbidden_scopes_json.clone()),
+            vbig(now),
+        ],
+    )?
+    BotPolicy {
+        tenant_id: p.tenant_id.clone(),
+        block_disposable_emails: p.block_disposable_emails,
+        require_human_for_signup: p.require_human_for_signup,
+        auto_tag_bot_domains: p.auto_tag_bot_domains,
+        bot_max_token_ttl_secs: p.bot_max_token_ttl_secs,
+        bot_forbidden_scopes_json: p.bot_forbidden_scopes_json.clone(),
+        updated_at: now,
+    }
+}
+
+pub fn set_user_account_kind(
+    tenant_id: str,
+    user_id: str,
+    kind: AccountKind,
+    signal: str,
+    owner_user_id: str,
+    now: u64,
+) -> UserAccountMeta needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec("DELETE FROM ${qi(d, "vs_user_account_meta")?} WHERE user_id = ${ph(d, 1u64)}", [vtext(user_id.clone())])?
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_user_account_meta")?} (user_id, tenant_id, account_kind, signal, owner_user_id, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)})",
+        [vtext(user_id.clone()), vtext(tenant_id.clone()), vtext(kind.as_str()), vtext(signal.clone()), vtext(owner_user_id.clone()), vbig(now)],
+    )?
+    UserAccountMeta {
+        user_id: user_id.clone(),
+        tenant_id: tenant_id.clone(),
+        account_kind: kind,
+        signal: signal.clone(),
+        owner_user_id: owner_user_id.clone(),
+        updated_at: now,
+    }
+}
+
+pub fn list_bot_users(tenant_id: str) -> Vec<UserAccountMeta> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT user_id, tenant_id, account_kind, signal, owner_user_id, updated_at FROM ${qi(d, "vs_user_account_meta")?} WHERE tenant_id = ${ph(d, 1u64)} AND account_kind != 'human' ORDER BY updated_at DESC",
+        [vtext(tenant_id.clone())],
+    )?
+    let out: Vec<UserAccountMeta> = []
+    for row in rows.view_of() {
+        let k = AccountKind.parse(rt(row.clone(), "account_kind")?) ?? .Bot
+        out.push(UserAccountMeta {
+            user_id: rt(row.clone(), "user_id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            account_kind: k,
+            signal: rt(row.clone(), "signal")?,
+            owner_user_id: rt(row.clone(), "owner_user_id")?,
+            updated_at: ru(row.clone(), "updated_at")?,
+        })
+    }
+    out
+}
+
+pub fn suspend_user_bots(tenant_id: str, owner_user_id: str, reason: str, now: u64) -> u64 needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let clients_n = db_exec_rows(
+        "UPDATE ${qi(d, "vs_oidc_client_meta")?} SET suspended = 1, suspended_reason = ${ph(d, 1u64)}, updated_at = ${ph(d, 2u64)} WHERE tenant_id = ${ph(d, 3u64)} AND owner_user_id = ${ph(d, 4u64)}",
+        [vtext(reason.clone()), vbig(now), vtext(tenant_id.clone()), vtext(owner_user_id.clone())],
+    )?
+    let grants_n = db_exec_rows(
+        "UPDATE ${qi(d, "vs_agent_session_grant")?} SET revoked = 1 WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(owner_user_id.clone())],
+    )?
+    clients_n + grants_n
+}
+
+pub fn cleanup_expired_artifacts(now: u64) -> CleanupSummary needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let dcr = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_oidc_client_meta")?} WHERE dcr_registered = 1 AND dcr_expires_at > 0 AND dcr_expires_at <= ${ph(d, 1u64)}",
+        [vbig(now)],
+    )?
+    let dev = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_device_code")?} WHERE expires_at > 0 AND expires_at <= ${ph(d, 1u64)}",
+        [vbig(now)],
+    )?
+    let grants = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_agent_session_grant")?} WHERE expires_at > 0 AND expires_at <= ${ph(d, 1u64)}",
+        [vbig(now)],
+    )?
+    let revoked = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_revoked_token")?} WHERE expires_at > 0 AND expires_at <= ${ph(d, 1u64)}",
+        [vbig(now)],
+    )?
+    CleanupSummary {
+        expired_dcr_clients: dcr,
+        expired_device_codes: dev,
+        expired_agent_grants: grants,
+        expired_revoked_tokens: revoked,
+    }
+}

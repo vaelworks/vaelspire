@@ -1,0 +1,102 @@
+namespace vaelspire.core
+
+pub struct VaelspireMetrics {
+    pub requests_total: u64 = 0u64
+    pub auth_sign_ins_total: u64 = 0u64
+    pub auth_failures_total: u64 = 0u64
+    pub oidc_tokens_issued_total: u64 = 0u64
+    pub forward_auth_allowed_total: u64 = 0u64
+    pub forward_auth_denied_total: u64 = 0u64
+    pub rate_limit_denied_total: u64 = 0u64
+    pub saml_assertions_total: u64 = 0u64
+    pub scim_requests_total: u64 = 0u64
+    pub alerts_dispatched_total: u64 = 0u64
+}
+
+pub fn VaelspireMetrics.new() -> VaelspireMetrics {
+    VaelspireMetrics {}
+}
+
+pub fn VaelspireMetrics.record_request(mut m: VaelspireMetrics) {
+    m.requests_total = m.requests_total + 1u64
+}
+
+pub fn VaelspireMetrics.record_sign_in(mut m: VaelspireMetrics, ok: bool) {
+    if ok {
+        m.auth_sign_ins_total = m.auth_sign_ins_total + 1u64
+    } else {
+        m.auth_failures_total = m.auth_failures_total + 1u64
+    }
+}
+
+pub fn VaelspireMetrics.record_oidc_token(mut m: VaelspireMetrics) {
+    m.oidc_tokens_issued_total = m.oidc_tokens_issued_total + 1u64
+}
+
+pub fn VaelspireMetrics.record_forward_auth(mut m: VaelspireMetrics, allowed: bool) {
+    if allowed {
+        m.forward_auth_allowed_total = m.forward_auth_allowed_total + 1u64
+    } else {
+        m.forward_auth_denied_total = m.forward_auth_denied_total + 1u64
+    }
+}
+
+pub fn VaelspireMetrics.record_rate_limit_denied(mut m: VaelspireMetrics) {
+    m.rate_limit_denied_total = m.rate_limit_denied_total + 1u64
+}
+
+pub fn VaelspireMetrics.record_saml_assertion(mut m: VaelspireMetrics) {
+    m.saml_assertions_total = m.saml_assertions_total + 1u64
+}
+
+pub fn VaelspireMetrics.record_scim_request(mut m: VaelspireMetrics) {
+    m.scim_requests_total = m.scim_requests_total + 1u64
+}
+
+pub fn VaelspireMetrics.record_alert(mut m: VaelspireMetrics) {
+    m.alerts_dispatched_total = m.alerts_dispatched_total + 1u64
+}
+
+pub fn VaelspireMetrics.render_prometheus(m: VaelspireMetrics) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# HELP vaelspire_requests_total Total HTTP requests handled by Vaelspire.\n")
+    b.push_str("# TYPE vaelspire_requests_total counter\n")
+    b.push_str("vaelspire_requests_total ")
+    b.push_u64(m.requests_total)
+    b.push_str("\n# HELP vaelspire_auth_sign_ins_total Successful authentication sign-ins.\n")
+    b.push_str("# TYPE vaelspire_auth_sign_ins_total counter\n")
+    b.push_str("vaelspire_auth_sign_ins_total ")
+    b.push_u64(m.auth_sign_ins_total)
+    b.push_str("\n# HELP vaelspire_auth_failures_total Failed authentication attempts.\n")
+    b.push_str("# TYPE vaelspire_auth_failures_total counter\n")
+    b.push_str("vaelspire_auth_failures_total ")
+    b.push_u64(m.auth_failures_total)
+    b.push_str("\n# HELP vaelspire_oidc_tokens_issued_total OIDC/OAuth2 tokens issued.\n")
+    b.push_str("# TYPE vaelspire_oidc_tokens_issued_total counter\n")
+    b.push_str("vaelspire_oidc_tokens_issued_total ")
+    b.push_u64(m.oidc_tokens_issued_total)
+    b.push_str("\n# HELP vaelspire_forward_auth_total Forward-auth decisions by outcome.\n")
+    b.push_str("# TYPE vaelspire_forward_auth_total counter\n")
+    b.push_str("vaelspire_forward_auth_total{outcome=\"allowed\"} ")
+    b.push_u64(m.forward_auth_allowed_total)
+    b.push_str("\nvaelspire_forward_auth_total{outcome=\"denied\"} ")
+    b.push_u64(m.forward_auth_denied_total)
+    b.push_str("\n# HELP vaelspire_rate_limit_denied_total Requests denied by rate limiting.\n")
+    b.push_str("# TYPE vaelspire_rate_limit_denied_total counter\n")
+    b.push_str("vaelspire_rate_limit_denied_total ")
+    b.push_u64(m.rate_limit_denied_total)
+    b.push_str("\n# HELP vaelspire_saml_assertions_total SAML 2.0 assertions issued.\n")
+    b.push_str("# TYPE vaelspire_saml_assertions_total counter\n")
+    b.push_str("vaelspire_saml_assertions_total ")
+    b.push_u64(m.saml_assertions_total)
+    b.push_str("\n# HELP vaelspire_scim_requests_total SCIM 2.0 directory requests handled.\n")
+    b.push_str("# TYPE vaelspire_scim_requests_total counter\n")
+    b.push_str("vaelspire_scim_requests_total ")
+    b.push_u64(m.scim_requests_total)
+    b.push_str("\n# HELP vaelspire_alerts_dispatched_total Alert events dispatched.\n")
+    b.push_str("# TYPE vaelspire_alerts_dispatched_total counter\n")
+    b.push_str("vaelspire_alerts_dispatched_total ")
+    b.push_u64(m.alerts_dispatched_total)
+    b.push_str("\n")
+    try { b.to_str()? } catch { _ => "" }
+}

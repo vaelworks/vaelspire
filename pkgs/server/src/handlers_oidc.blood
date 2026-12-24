@@ -1,0 +1,311 @@
+namespace vaelspire.server
+
+pub fn handle_oidc_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+    let body = body_text(ctx.clone())
+    let rid = ctx.route_id()
+
+    if rid == RT_OIDC_DISCOVERY || rid == RT_OIDC_AUTH_SERVER {
+        return json_ok(200u16, vaelspire.protocols.render_oidc_discovery_json(cfg))
+    }
+
+    if rid == RT_OIDC_PROTECTED_RESOURCE || rid == RT_OIDC_PROTECTED_RESOURCE_ROOT {
+        return json_ok(200u16, vaelspire.protocols.render_protected_resource_metadata_json(cfg))
+    }
+
+    if rid == RT_OIDC_JWKS {
+        let prov = try { vaelspire.protocols.build_oidc_provider(cfg)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, prov.keys.to_jwks_json())
+    }
+
+    if rid == RT_OIDC_DEVICE_AUTH {
+        let client_id = json_str_or(body.clone(), "client_id", "")
+        if client_id.is_empty() {
+            return json_err(400u16, "client_id is required")
+        }
+        let scope = json_str_or(body.clone(), "scope", "openid profile email")
+        let resource = json_str_or(body, "resource", "")
+        let tenant_id = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let rec = try { vaelspire.protocols.start_device_authorization(tenant_id, client_id, scope, resource, cfg.digest_key.view_of(), now)? } catch { e => return core_err_resp(e) }
+        let base = vaelspire.core.strip_trailing_slash(cfg.issuer_url.clone())
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"device_code\":")
+        std.json.push_str(mut out, rec.device_code)
+        out.push_str(",\"user_code\":")
+        std.json.push_str(mut out, rec.user_code.clone())
+        out.push_str(",\"verification_uri\":")
+        std.json.push_str(mut out, "${base}/ui/device")
+        out.push_str(",\"verification_uri_complete\":")
+        std.json.push_str(mut out, "${base}/ui/device?user_code=${rec.user_code}")
+        out.push_str(",\"expires_in\":600,\"interval\":")
+        out.push_u64(rec.interval_secs)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_OIDC_DEVICE_INSPECT {
+        let uc = ctx.query("user_code") ?? ""
+        if uc.is_empty() {
+            return json_err(400u16, "user_code query parameter is required")
+        }
+        let rec = try { vaelspire.protocols.inspect_device_code(uc)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"user_code\":")
+        std.json.push_str(mut out, rec.user_code)
+        out.push_str(",\"client_id\":")
+        std.json.push_str(mut out, rec.client_id)
+        out.push_str(",\"scope\":")
+        std.json.push_str(mut out, rec.scope)
+        out.push_str(",\"status\":")
+        std.json.push_str(mut out, rec.status)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_OIDC_DEVICE_APPROVE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let uc = json_str_or(body.clone(), "user_code", "")
+        let approve = json_bool_or(body, "approve", true)
+        try { vaelspire.protocols.approve_device_code(uc, p.user_id, approve)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"ok\":true}")
+    }
+
+    if rid == RT_OIDC_TOKEN {
+        let grant_type = json_str_or(body.clone(), "grant_type", "")
+        if grant_type == "urn:ietf:params:oauth:grant-type:device_code" {
+            let dc = json_str_or(body, "device_code", "")
+            let polled = try { vaelspire.protocols.poll_device_code(dc, cfg.digest_key.view_of(), now)? } catch { e => return json_err(400u16, e.message()) }
+            let sk = try { vaelspire.protocols.derive_oidc_signing_key(cfg.digest_key.view_of(), cfg.oidc_signing_alg)? } catch { e => return core_err_resp(e) }
+            let jti = try { vaelspire.core.new_id()? } catch { e => return core_err_resp(e) }
+            let tok = try { neotales.auth.oidc.sign_access_token(sk, cfg.effective_oidc_issuer(), polled.approved_user_id, polled.client_id, polled.scope, .None, .Some(polled.tenant_id), now, 3600u64, jti)? } catch { _ => return json_err(500u16, "token signing failed") }
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"access_token\":")
+            std.json.push_str(mut out, tok)
+            out.push_str(",\"token_type\":\"Bearer\",\"expires_in\":3600}")
+            return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+        }
+        return json_err(400u16, "unsupported_grant_type")
+    }
+
+    if rid == RT_OIDC_REVOKE {
+        let jti = json_str_or(body.clone(), "jti", json_str_or(body, "token", ""))
+        if !jti.is_empty() {
+            let tenant_id = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { _ => cfg.default_tenant.clone() }
+            let _ = try vaelspire.protocols.revoke_token_jti(tenant_id, jti, now + 3600u64, now)
+        }
+        return json_ok(200u16, "{\"revoked\":true}")
+    }
+
+    if rid == RT_OIDC_INTROSPECT {
+        let tok = json_str_or(body, "token", "")
+        if tok.is_empty() {
+            return json_ok(200u16, "{\"active\":false}")
+        }
+        let prov = try { vaelspire.protocols.build_oidc_provider(cfg.clone())? } catch { _ => return json_ok(200u16, "{\"active\":false}") }
+        let verifier = neotales.auth.oidc.verifier_from_jwkset(prov.keys)
+        let verified = try { verifier.verify(tok, now)? } catch { _ => return json_ok(200u16, "{\"active\":false}") }
+        if verified.jti is .Some(j) {
+            let rev = try { vaelspire.protocols.is_token_jti_revoked(j)? } catch { _ => false }
+            if rev { return json_ok(200u16, "{\"active\":false}") }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"active\":true,\"sub\":")
+        std.json.push_str(mut out, verified.sub ?? "")
+        out.push_str(",\"iss\":")
+        std.json.push_str(mut out, verified.iss ?? "")
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{\"active\":false}" })
+    }
+
+    if rid == RT_OIDC_USERINFO {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"sub\":")
+        std.json.push_str(mut out, p.user_id)
+        out.push_str(",\"email\":")
+        std.json.push_str(mut out, p.email)
+        out.push_str(",\"tenant_id\":")
+        std.json.push_str(mut out, p.tenant_id)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_OIDC_REGISTER {
+        if !cfg.enable_dcr {
+            return json_err(403u16, "dynamic client registration is disabled")
+        }
+        if cfg.dcr_initial_access_token is .Some(iat) && !iat.is_empty() {
+            let presented = ctx.bearer() ?? ""
+            if presented != iat {
+                return json_err(401u16, "invalid initial access token")
+            }
+        }
+        let tenant_id = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let name = json_str_or(body.clone(), "client_name", "DCR Client")
+        let (cli, sec) = try { vaelspire.protocols.create_oidc_client(tenant_id, name, true, "[]", "[\"openid\",\"profile\",\"email\"]", "[\"authorization_code\"]", true, "", cfg.digest_key.view_of(), now)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"client_id\":")
+        std.json.push_str(mut out, cli.client_id)
+        out.push_str(",\"client_secret\":")
+        std.json.push_str(mut out, sec ?? "")
+        out.push_str(",\"client_name\":")
+        std.json.push_str(mut out, cli.name)
+        out.push_str("}")
+        return json_ok(201u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ADMIN_OIDC_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let clients = try { vaelspire.protocols.list_oidc_clients(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"clients\":[")
+        let i = 0u64
+        while i < clients.len() {
+            if i > 0u64 { out.push_str(",") }
+            let c = clients[i].clone()
+            out.push_str("{\"client_id\":")
+            std.json.push_str(mut out, c.client_id)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, c.name)
+            out.push_str(",\"confidential\":")
+            out.push_str(if c.confidential { "true" } else { "false" })
+            out.push_str(",\"require_pkce\":")
+            out.push_str(if c.require_pkce { "true" } else { "false" })
+            out.push_str(",\"suspended\":")
+            out.push_str(if c.suspended { "true" } else { "false" })
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ADMIN_OIDC_CREATE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let name = json_str_or(body.clone(), "name", "")
+        let conf = json_bool_or(body.clone(), "confidential", true)
+        let pkce = json_bool_or(body.clone(), "require_pkce", true)
+        let bcl = json_str_or(body, "backchannel_logout_uri", "")
+        let (cli, sec) = try { vaelspire.protocols.create_oidc_client(p.tenant_id, name, conf, "[]", "[\"openid\",\"profile\",\"email\"]", "[\"authorization_code\",\"refresh_token\"]", pkce, bcl, cfg.digest_key.view_of(), now)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"client_id\":")
+        std.json.push_str(mut out, cli.client_id)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, cli.name)
+        out.push_str(",\"client_secret\":")
+        match sec {
+            .Some(s) => std.json.push_str(mut out, s),
+            .None => out.push_str("null"),
+        }
+        out.push_str("}")
+        return json_ok(201u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ADMIN_OIDC_LIFECYCLE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let cid = match ctx.param_named("client_id") {
+            .Some(v) => v,
+            .None => return json_err(400u16, "missing client_id"),
+        }
+        let suspended = json_bool_or(body.clone(), "suspended", false)
+        let reason = json_str_or(body.clone(), "suspended_reason", "")
+        let allow_dev = json_bool_or(body.clone(), "allow_device_flow", false)
+        let allow_tx = json_bool_or(body, "allow_token_exchange", false)
+        try { vaelspire.protocols.update_oidc_client_lifecycle(p.tenant_id, cid, suspended, reason, allow_dev, allow_tx, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"updated\":true}")
+    }
+
+    if rid == RT_ADMIN_OIDC_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let cid = match ctx.param_named("client_id") {
+            .Some(v) => v,
+            .None => return json_err(400u16, "missing client_id"),
+        }
+        try { vaelspire.protocols.delete_oidc_client(p.tenant_id, cid)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_AGENT_SESSIONS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let grants = try { vaelspire.protocols.list_agent_sessions(p.tenant_id, p.user_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"sessions\":[")
+        let i = 0u64
+        while i < grants.len() {
+            if i > 0u64 { out.push_str(",") }
+            let g = grants[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, g.id)
+            out.push_str(",\"client_id\":")
+            std.json.push_str(mut out, g.client_id)
+            out.push_str(",\"scope\":")
+            std.json.push_str(mut out, g.scope)
+            out.push_str(",\"revoked\":")
+            out.push_str(if g.revoked { "true" } else { "false" })
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_AGENT_SESSIONS_CREATE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let cid = json_str_or(body.clone(), "client_id", "")
+        let scope = json_str_or(body.clone(), "scope", "openid")
+        let resource = json_str_or(body.clone(), "resource", "")
+        let ttl = json_u64_or(body, "ttl_secs", 3600u64)
+        let g = try { vaelspire.protocols.create_agent_session(p.tenant_id, p.user_id, cid, scope, resource, ttl, now)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, g.id)
+        out.push_str(",\"client_id\":")
+        std.json.push_str(mut out, g.client_id)
+        out.push_str(",\"expires_at\":")
+        out.push_u64(g.expires_at)
+        out.push_str("}")
+        return json_ok(201u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_AGENT_SESSIONS_REVOKE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let gid = match ctx.param_named("id") {
+            .Some(v) => v,
+            .None => return json_err(400u16, "missing id"),
+        }
+        try { vaelspire.protocols.revoke_agent_session(p.tenant_id, p.user_id, gid)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    neotales.web.unmatched_ctx_response(ctx)
+}

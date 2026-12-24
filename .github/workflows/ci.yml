@@ -2,177 +2,270 @@ name: CI
 
 on:
   push:
-    branches: [prototype, dev, main]
+    branches: [dev, blood]
   pull_request:
-    branches: [prototype, dev, main]
+    branches: [dev, blood]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
+  ZIG_VERSION: "0.14.1"
+  ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+  XWIN_VERSION: "0.10.0"
+  XWIN_SHA256: "d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88"
 
 jobs:
-  fmt-clippy-test:
-    name: Rust fmt, clippy, unit/integration & supply-chain checks
-    runs-on: ubuntu-latest
+  # Stage 1: Blood check, test, and lint once on ubuntu-24.04.
+  gate:
+    name: gate (check + test + lint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install OpenSSL headers
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Ensure clang >= 16
+        shell: bash
         run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+      - name: Install pinned Blood v0.0.19
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Verify Blood version
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version | tee "$RUNNER_TEMP/blood-version.txt"
+          grep -Eq '^blood[[:space:]]+0\.0\.19([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
+      - name: blood pkg fetch
+        shell: bash
+        run: blood pkg fetch
+      - name: blood check
+        shell: bash
+        run: blood check pkgs/core pkgs/protocols pkgs/server pkgs/cli pkgs/e2e
+      - name: blood test
+        shell: bash
+        run: blood test pkgs/core pkgs/protocols pkgs/server
+      - name: blood lint
+        shell: bash
+        run: blood lint pkgs/core pkgs/protocols pkgs/server pkgs/cli pkgs/e2e
+
+  # Stage 2: Cross-build all 6 targets (vaelspire + vaelspire-e2e) in parallel on ubuntu-24.04.
+  build:
+    name: build (${{ matrix.slug }})
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64
+            linker: zig
+            ext: ""
+          - slug: linux-arm64
+            linker: zig
+            ext: ""
+          - slug: macos-arm64
+            linker: zig
+            ext: ""
+          - slug: macos-amd64
+            linker: zig
+            ext: ""
+          - slug: windows-amd64
+            linker: xwin
+            ext: ".exe"
+          - slug: windows-arm64
+            linker: xwin
+            ext: ".exe"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      SLUG: ${{ matrix.slug }}
+      EXT: ${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Install clang, llvm-link, and lld
+        shell: bash
+        run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+          sudo apt-get install -y --no-install-recommends clang llvm lld xz-utils
+          clang --version
+      - name: Cache Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          version: 10
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check and build SvelteKit UI assets for embed-ui
+          path: ~/.cache/vaelspire-zig
+          key: zig-linux-x86_64-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+      - name: Install SHA-256 verified Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
+        shell: bash
         run: |
-          pnpm --dir ui install --frozen-lockfile
-          pnpm --dir ui run check
-          pnpm --dir ui run build
-
-      - name: Verify forbid(unsafe_code) across workspace crates
-        run: |
-          for manifest in crates/*/*/Cargo.toml; do
-            dir=$(dirname "$manifest")
-            if [ -f "$dir/src/lib.rs" ]; then
-              grep -q '#!\[forbid(unsafe_code)\]' "$dir/src/lib.rs"
+          set -euo pipefail
+          ZIG_DIR="$HOME/.cache/vaelspire-zig"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            zig_tar="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+            zig_tar_alt="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --max-time 60 \
+              "https://pkg.machengine.org/zig/${zig_tar}" -o "$RUNNER_TEMP/zig.tar.xz"; then
+              curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                "https://ziglang.org/download/${ZIG_VERSION}/${zig_tar_alt}" -o "$RUNNER_TEMP/zig.tar.xz"
             fi
-          done
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy (-D warnings) across default & full features
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p vaelspire-app -p vaelspire-cli --all-targets --features passkey,embed-ui,postgres,mysql,mssql,libsql,d1 -- -D warnings
-
-      - name: Run workspace unit & integration tests
-        run: |
-          cargo test --workspace
-          cargo test -p vaelspire-app -p vaelspire-cli --features passkey,embed-ui,postgres,mysql,mssql,libsql
-
-      - name: Install and run cargo-deny checks
-        run: |
-          cargo install --locked cargo-deny
-          cargo deny check
-
-  live-databases:
-    name: Live PostgreSQL & MySQL Integration Tests
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/dev') ||
-      (github.event_name == 'pull_request' && github.base_ref == 'dev')
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: vael_test
-          POSTGRES_PASSWORD: Str0ngPass123
-          POSTGRES_DB: vael_store_test
-        ports:
-          - 15432:5432
-        options: >-
-          --health-cmd="pg_isready -U vael_test"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=10
-
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: RootPass123!
-          MYSQL_DATABASE: vael_store_test
-          MYSQL_USER: vael_test
-          MYSQL_PASSWORD: Str0ngPass123
-        ports:
-          - 13306:3306
-        command: --log-bin-trust-function-creators=1
-        options: >-
-          --health-cmd="mysqladmin ping -h localhost -pRootPass123!"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=15
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install database clients & OpenSSL headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config postgresql-client mysql-client
-
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Provision live test databases
-        run: |
-          PGPASSWORD=Str0ngPass123 psql -h 127.0.0.1 -p 15432 -U vael_test -d postgres -c "CREATE DATABASE vael_app_test;"
-          mysql -h 127.0.0.1 -P 13306 -u root -pRootPass123! -e "CREATE DATABASE vael_app_test; GRANT ALL PRIVILEGES ON vael_app_test.* TO 'vael_test'@'%'; FLUSH PRIVILEGES;"
-
-      - name: Run live DB suites
-        run: |
-          VAEL_TEST_POSTGRES_URL="postgres://vael_test:Str0ngPass123@127.0.0.1:15432/vael_app_test?sslmode=disable" \
-          VAEL_TEST_MYSQL_URL="mysql://vael_test:Str0ngPass123@127.0.0.1:13306/vael_app_test?tls=plaintext_loopback" \
-            cargo test -p vaelspire-app --features postgres,mysql --test live_databases
-
-  ui-e2e:
-    name: SvelteKit & Playwright Browser E2E
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/dev') ||
-      (github.event_name == 'pull_request' && github.base_ref == 'dev')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install OpenSSL headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
-
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+            mkdir -p "$ZIG_DIR"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$ZIG_DIR" --strip-components=1
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
+      - name: Cache xwin Windows SDK/CRT sysroot
+        if: matrix.linker == 'xwin'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          version: 10
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+          path: ~/.cache/vaelspire-xwin
+          key: xwin-${{ env.XWIN_VERSION }}-${{ env.XWIN_SHA256 }}-x86_64-aarch64-v1
+      - name: Install SHA-256 verified xwin and splat Windows sysroot
+        if: matrix.linker == 'xwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          XWIN_ROOT="$HOME/.cache/vaelspire-xwin"
+          if [ ! -d "$XWIN_ROOT/sysroot/crt/lib/x86_64" ] || [ ! -d "$XWIN_ROOT/sysroot/crt/lib/aarch64" ]; then
+            url="https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/xwin-${XWIN_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+              "$url" -o "$RUNNER_TEMP/xwin.tar.gz"
+            echo "${XWIN_SHA256}  $RUNNER_TEMP/xwin.tar.gz" | sha256sum --check --strict
+            mkdir -p "$RUNNER_TEMP/xwin-bin" "$XWIN_ROOT"
+            tar -xzf "$RUNNER_TEMP/xwin.tar.gz" -C "$RUNNER_TEMP/xwin-bin" --strip-components=1
+            "$RUNNER_TEMP/xwin-bin/xwin" --accept-license --cache-dir "$RUNNER_TEMP/xwin-dl" --arch x86_64,aarch64 splat --copy --output "$XWIN_ROOT/sysroot"
+          fi
+          echo "XWIN_DIR=$XWIN_ROOT/sysroot" >> "$GITHUB_ENV"
+      - name: Install pinned Blood v0.0.19
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Cross-build vaelspire and vaelspire-e2e
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          chmod +x eng/build-target.sh
+          mkdir -p "$RUNNER_TEMP/stage" "$RUNNER_TEMP/artifacts"
+          ./eng/build-target.sh "$SLUG" vaelspire.cli.main "$RUNNER_TEMP/stage/vaelspire${EXT}"
+          ./eng/build-target.sh "$SLUG" vaelspire.e2e.main "$RUNNER_TEMP/stage/vaelspire-e2e${EXT}"
+          if [ -z "$EXT" ]; then
+            chmod 0755 "$RUNNER_TEMP/stage/vaelspire" "$RUNNER_TEMP/stage/vaelspire-e2e"
+            tar -czf "$RUNNER_TEMP/artifacts/vaelspire-ci-${SLUG}.tar.gz" -C "$RUNNER_TEMP/stage" vaelspire vaelspire-e2e
+          else
+            cp "$RUNNER_TEMP/stage/vaelspire.exe" "$RUNNER_TEMP/stage/vaelspire-e2e.exe" "$RUNNER_TEMP/artifacts/"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          node-version: "22"
-          cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
+          name: vaelspire-ci-${{ matrix.slug }}
+          path: ${{ runner.temp }}/artifacts/*
+          if-no-files-found: error
+          retention-days: 3
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Build UI & embedded Vaelspire binary
+  # Stage 3: Compiler-free native E2E tests on Linux amd64, Linux arm64, macOS arm64, Windows amd64.
+  # No Blood, Clang, Zig, MSVC, or xwin toolchains are installed on these runners.
+  e2e:
+    name: e2e (${{ matrix.slug }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64
+            runner: ubuntu-24.04
+          - slug: linux-arm64
+            runner: ubuntu-24.04-arm
+          - slug: macos-arm64
+            runner: macos-15
+          - slug: windows-amd64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      SLUG: ${{ matrix.slug }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vaelspire-ci-${{ matrix.slug }}
+          path: ${{ runner.temp }}/bin
+      - name: Run Unix E2E and CLI smoke suite
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
-          pnpm --dir ui install --frozen-lockfile
-          pnpm --dir ui run check
-          pnpm --dir ui run build
-          cargo build -p vaelspire-cli --features passkey,embed-ui
-
-      - name: Run Playwright browser E2E suite
+          set -euo pipefail
+          tar -xzf "$RUNNER_TEMP/bin/vaelspire-ci-${SLUG}.tar.gz" -C "$RUNNER_TEMP/bin"
+          chmod +x "$RUNNER_TEMP/bin/vaelspire" "$RUNNER_TEMP/bin/vaelspire-e2e"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            otool -L "$RUNNER_TEMP/bin/vaelspire"
+            vtool -show-build "$RUNNER_TEMP/bin/vaelspire" || true
+            codesign --force --sign - "$RUNNER_TEMP/bin/vaelspire"
+            codesign --force --sign - "$RUNNER_TEMP/bin/vaelspire-e2e"
+          fi
+          "$RUNNER_TEMP/bin/vaelspire-e2e"
+          "$RUNNER_TEMP/bin/vaelspire" version
+          "$RUNNER_TEMP/bin/vaelspire" keygen
+          "$RUNNER_TEMP/bin/vaelspire" routes --json
+          "$RUNNER_TEMP/bin/vaelspire" config dump
+          "$RUNNER_TEMP/bin/vaelspire" --database-url "sqlite://:memory:" migrate
+          "$RUNNER_TEMP/bin/vaelspire" --database-url "sqlite://:memory:" cleanup --json
+      - name: Run Windows E2E and CLI smoke suite
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          cd ui/e2e
-          npm ci
-          npx playwright install --with-deps chromium
-          npx playwright test --reporter=list
+          $ErrorActionPreference = "Stop"
+          $binDir = Join-Path $env:RUNNER_TEMP "bin"
+          & "$binDir\vaelspire-e2e.exe"
+          if ($LASTEXITCODE -ne 0) { throw "vaelspire-e2e.exe failed ($LASTEXITCODE)" }
+          & "$binDir\vaelspire.exe" version
+          if ($LASTEXITCODE -ne 0) { throw "vaelspire.exe version failed ($LASTEXITCODE)" }
+          & "$binDir\vaelspire.exe" keygen
+          if ($LASTEXITCODE -ne 0) { throw "vaelspire.exe keygen failed ($LASTEXITCODE)" }
+          & "$binDir\vaelspire.exe" routes --json
+          if ($LASTEXITCODE -ne 0) { throw "vaelspire.exe routes failed ($LASTEXITCODE)" }
+          & "$binDir\vaelspire.exe" config dump
+          if ($LASTEXITCODE -ne 0) { throw "vaelspire.exe config dump failed ($LASTEXITCODE)" }
+          & "$binDir\vaelspire.exe" --database-url "sqlite://:memory:" migrate
+          if ($LASTEXITCODE -ne 0) { throw "vaelspire.exe migrate failed ($LASTEXITCODE)" }
+          & "$binDir\vaelspire.exe" --database-url "sqlite://:memory:" cleanup --json
+          if ($LASTEXITCODE -ne 0) { throw "vaelspire.exe cleanup failed ($LASTEXITCODE)" }

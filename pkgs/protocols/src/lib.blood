@@ -1,0 +1,5 @@
+namespace vaelspire.protocols
+
+pub fn protocol_version() -> str {
+    vaelspire.core.VERSION
+}

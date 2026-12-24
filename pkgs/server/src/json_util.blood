@@ -1,0 +1,98 @@
+namespace vaelspire.server
+
+pub fn json_ok(status: u16, body: str) -> http.Response {
+    let raw = std.bytes.of_str(body)
+    neotales.web.Reply.bytes(status, move raw)
+        .with_content_type("application/json; charset=utf-8")
+        .into_response()
+}
+
+pub fn json_reply(status: u16, body: str) -> neotales.web.Reply {
+    let raw = std.bytes.of_str(body)
+    neotales.web.Reply.bytes(status, move raw)
+        .with_content_type("application/json; charset=utf-8")
+}
+
+pub fn json_err(status: u16, msg: str) -> http.Response {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    std.json.push_str(mut b, msg)
+    b.push_str("}")
+    let s = try { b.to_str()? } catch { _ => "{\"error\":\"internal error\"}" }
+    json_ok(status, s)
+}
+
+pub fn core_err_resp(e: vaelspire.core.CoreError) -> http.Response {
+    json_err(e.status_code(), e.message())
+}
+
+pub fn auth_err_resp(e: neotales.auth.AuthError) -> http.Response {
+    let w = neotales.auth.web.web_error_from_auth(e)
+    neotales.web.Reply.problem_default(move w).into_response()
+}
+
+pub fn xml_resp(status: u16, xml: str) -> http.Response {
+    let raw = std.bytes.of_str(xml)
+    neotales.web.Reply.bytes(status, move raw)
+        .with_content_type("application/xml; charset=utf-8")
+        .into_response()
+}
+
+pub fn prom_resp(body: str) -> http.Response {
+    let raw = std.bytes.of_str(body)
+    neotales.web.Reply.bytes(200u16, move raw)
+        .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+        .into_response()
+}
+
+pub fn body_text(ctx: neotales.web.Ctx) -> str {
+    try { std.text.from_utf8_slice(ctx.req.body_bytes())? } catch { _ => "" }
+}
+
+pub fn json_str(raw: str, key: str) -> Option<str> {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let f = try { c.field(key)? } catch { _ => return .None }
+    let s = try { f.as_str()? } catch { _ => return .None }
+    .Some(s)
+}
+
+pub fn json_str_or(raw: str, key: str, fallback: str) -> str {
+    json_str(raw, key) ?? fallback
+}
+
+pub fn json_bool_or(raw: str, key: str, fallback: bool) -> bool {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let f = try { c.field(key)? } catch { _ => return fallback }
+    try { f.as_bool()? } catch { _ => fallback }
+}
+
+pub fn json_u64_or(raw: str, key: str, fallback: u64) -> u64 {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let f = try { c.field(key)? } catch { _ => return fallback }
+    try { f.as_u64()? } catch { _ => fallback }
+}
+
+pub fn build_set_cookie(name: str, val: str, max_age: u64, secure: bool, domain: Option<str>, http_only: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("${name}=${val}; Path=/; SameSite=Lax")
+    if http_only { b.push_str("; HttpOnly") }
+    if secure { b.push_str("; Secure") }
+    if max_age > 0u64 {
+        b.push_str("; Max-Age=")
+        b.push_u64(max_age)
+    }
+    if domain is .Some(dom) && !dom.is_empty() {
+        b.push_str("; Domain=${dom}")
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+pub fn build_clear_cookie(name: str, secure: bool, domain: Option<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("${name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+    if secure { b.push_str("; Secure") }
+    if domain is .Some(dom) && !dom.is_empty() {
+        b.push_str("; Domain=${dom}")
+    }
+    try { b.to_str()? } catch { _ => "" }
+}

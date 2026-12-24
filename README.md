@@ -1,16 +1,26 @@
 # Vaelspire
 
-Identity and authentication platform by Neotales, re-architected around **Laravel for Rust** (`laravel-rust`), `neotales-*` primitives (`neotales-dbapi`, `neotales-config`, `neotales-retry`, `neotales-resilience`), and reusable `vaelx-*` application modules.
+Identity and authentication platform by Neotales, written in **Blood** over `neotales/blood` (`neotales.web`, `neotales.auth`, `neotales.auth.oidc`, `neotales.auth.web`, `neotales.audit`, `neotales.db`, `neotales.notifications`) with the Obsidian Forge SvelteKit UI (`ui/`).
 
-## Branch Layout
+## Archive
 
-- `archive` — Orphaned read-only snapshot of the legacy pre-Laravel-Rust Vaelspire codebase.
-- `dev` — Clean mainline integration branch (never includes `.gitmodules` or `submodules/`).
-- `prototype` — Active prototyping branch containing experimental crates, submodules (`rs-db`, `rs-retry`), and extraction candidates before they move to dedicated repositories (`neotales/vaelx-auth`, `neotales/vaelx-laravel`, etc.).
+The previous Rust implementation is preserved on the `archive/rust` tag.
 
-## Crate Naming & Boundaries
+## Workspace Packages
 
-- `neotales-*` — Lower-level, runtime/framework-agnostic primitives (`rs-db`, `rs-config`, `rs-retry`, `rs-notification-sinks`).
-- `vaelx-*` — Reusable application primitives and shared modules (`vaelx-auth*`) that **never** depend on a web framework.
-- `vaelx-laravel-*` — High-level Laravel for Rust integration (`vaelx-laravel-config`, `vaelx-laravel-resilience`, `vaelx-laravel-dbapi`, `vaelx-laravel-auth`).
-- `vaelspire*` — Vaelspire-specific application, UI, and CLI crates.
+- `pkgs/core` (`vaelspire.core`) — Configuration, conditional SQL migrations, security, metrics, claim mapping, branding, mail, media, alerts, RBAC, bots, profiles, GDPR, org portal, proxy apps, and portal queries.
+- `pkgs/protocols` (`vaelspire.protocols`) — OIDC 1.0, OAuth 2.0, Agent OAuth (RFC 8628 Device Flow, RFC 7591 DCR, agent sessions), SAML 2.0, SCIM 2.0, LDAP, WS-Fed, and direct JWT federation.
+- `pkgs/server` (`vaelspire.server`) — Relocatable HTTP routes over `neotales.web` and `TestClient` integration tests.
+- `pkgs/cli` (`vaelspire.cli`) — `vaelspire` CLI binary (`serve`, `migrate`, `keygen`, `routes`, `config`, `admin`, `user`, `org`, `rbac`, `proxy`, `cleanup`, `version`).
+- `pkgs/e2e` (`vaelspire.e2e`) — Prebuilt cross-platform E2E test binary run on every OS/arch runner in CI.
+
+## Quickstart
+
+```sh
+git submodule update --init --recursive
+blood pkg fetch
+blood check pkgs/core pkgs/protocols pkgs/server pkgs/cli pkgs/e2e
+blood test pkgs/core pkgs/protocols pkgs/server
+blood build vaelspire.cli.main -o dist/vaelspire
+./dist/vaelspire version
+```

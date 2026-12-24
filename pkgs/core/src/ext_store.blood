@@ -1,0 +1,155 @@
+namespace vaelspire.core
+
+pub fn qi(d: neotales.db.Dialect, name: str) -> str fails { CoreError } {
+    let r = try { d.quote_ident(name)? } catch { _ => fail .Db("quote_ident failed") }
+    r
+}
+
+pub fn ph(d: neotales.db.Dialect, i: u64) -> str {
+    d.placeholder(i)
+}
+
+pub fn dialect() -> neotales.db.Dialect needs { neotales.db.Db } {
+    neotales.db.Db.dialect()
+}
+
+pub fn db_exec(sql: str, params: Vec<neotales.db.Value>) -> () needs { neotales.db.Db } fails { CoreError } {
+    let r = try { neotales.db.Db.execute(sql, params)? } catch { _ => fail .Db("db execute failed") }
+    let _ = r
+}
+
+pub fn db_exec_rows(sql: str, params: Vec<neotales.db.Value>) -> u64 needs { neotales.db.Db } fails { CoreError } {
+    let r = try { neotales.db.Db.execute(sql, params)? } catch { _ => fail .Db("db execute failed") }
+    r.rows_affected
+}
+
+pub fn db_query(sql: str, params: Vec<neotales.db.Value>) -> Vec<neotales.db.Row> needs { neotales.db.Db } fails { CoreError } {
+    let r = try { neotales.db.Db.query(sql, params)? } catch { _ => fail .Db("db query failed") }
+    r.rows.clone()
+}
+
+pub fn rv(row: neotales.db.Row, col: str) -> neotales.db.Value fails { CoreError } {
+    let r = try { row.get(col)? } catch { _ => fail .Db("missing column ${col}") }
+    r
+}
+
+pub fn rt(row: neotales.db.Row, col: str) -> str fails { CoreError } {
+    match rv(row, col)? {
+        .Text(s) => s.clone(),
+        .Null => "",
+        _ => fail .Db("expected text column"),
+    }
+}
+
+pub fn ri(row: neotales.db.Row, col: str) -> i64 fails { CoreError } {
+    match rv(row, col)? {
+        .Int(n) => n,
+        .Null => 0i64,
+        _ => fail .Db("expected int column"),
+    }
+}
+
+pub fn ru(row: neotales.db.Row, col: str) -> u64 fails { CoreError } {
+    let v = ri(row, col)?
+    if v < 0i64 { 0u64 } else { v.to_u64() }
+}
+
+pub fn rb(row: neotales.db.Row, col: str) -> bool fails { CoreError } {
+    ri(row, col)? != 0i64
+}
+
+pub fn opt_text(row: neotales.db.Row, col: str) -> Option<str> fails { CoreError } {
+    match rv(row, col)? {
+        .Text(s) => .Some(s.clone()),
+        .Null => .None,
+        _ => fail .Db("expected optional text column"),
+    }
+}
+
+pub fn opt_u64(row: neotales.db.Row, col: str) -> Option<u64> fails { CoreError } {
+    match rv(row, col)? {
+        .Int(n) => if n < 0i64 { .None } else { .Some(n.to_u64()) },
+        .Null => .None,
+        _ => fail .Db("expected optional int column"),
+    }
+}
+
+pub fn vtext(s: str) -> neotales.db.Value {
+    neotales.db.Value.Text(s.clone())
+}
+
+pub fn vbig(n: u64) -> neotales.db.Value {
+    neotales.db.Value.Int(n.to_i64())
+}
+
+pub fn vi64(n: i64) -> neotales.db.Value {
+    neotales.db.Value.Int(n)
+}
+
+pub fn vbool(b: bool) -> neotales.db.Value {
+    neotales.db.Value.Int(if b { 1i64 } else { 0i64 })
+}
+
+pub fn vopt_text(o: Option<str>) -> neotales.db.Value {
+    match o {
+        .Some(s) => neotales.db.Value.Text(s.clone()),
+        .None => neotales.db.Value.Null,
+    }
+}
+
+pub fn vopt_u64(o: Option<u64>) -> neotales.db.Value {
+    match o {
+        .Some(n) => vbig(n),
+        .None => neotales.db.Value.Null,
+    }
+}
+
+pub fn new_id() -> str needs { std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let u = try { neotales.uuid.Uuid.v7()? } catch { _ => fail .Crypto("uuid v7 generation failed") }
+    u.to_string()
+}
+
+pub fn now_unix() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0i64 { 0u64 } else { (ts.ns / 1_000_000_000i64).to_u64() }
+}
+
+pub fn random_hex(num_bytes: u64) -> str needs { std.sys.Random } fails { CoreError } {
+    let buf = try { std.sys.Random.bytes(num_bytes)? } catch { _ => fail .Crypto("random bytes failed") }
+    std.enc.hex_str(buf.view_of())
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    try { b.to_str()? } catch { _ => s.clone() }
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 97u8 && ch <= 122u8 {
+            b.push_byte(ch - 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    try { b.to_str()? } catch { _ => s.clone() }
+}
+
+pub fn keyed_digest_hex(key: [u8], domain: str, raw: str) -> str {
+    let d = neotales.auth.token_digest(key, domain, raw)
+    std.enc.hex_str(d.view_of())
+}

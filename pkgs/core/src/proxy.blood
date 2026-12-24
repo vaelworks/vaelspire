@@ -1,0 +1,111 @@
+namespace vaelspire.core
+
+@derive(Eq, Show)
+pub struct ProxyApp {
+    pub id: str
+    pub tenant_id: str
+    pub slug: str
+    pub name: str
+    pub external_host: str
+    pub upstream_url: str
+    pub required_role: str
+    pub required_permission: str
+    pub allow_bots: bool
+    pub strip_prefix: bool
+    pub created_at: u64
+}
+
+pub fn list_proxy_apps(tenant_id: str) -> Vec<ProxyApp> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, slug, name, external_host, upstream_url, required_role, required_permission, allow_bots, strip_prefix, created_at FROM ${qi(d, "vs_proxy_app")?} WHERE tenant_id = ${ph(d, 1u64)} ORDER BY slug ASC",
+        [vtext(tenant_id.clone())],
+    )?
+    let out: Vec<ProxyApp> = []
+    for row in rows.view_of() {
+        out.push(ProxyApp {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            slug: rt(row.clone(), "slug")?,
+            name: rt(row.clone(), "name")?,
+            external_host: rt(row.clone(), "external_host")?,
+            upstream_url: rt(row.clone(), "upstream_url")?,
+            required_role: rt(row.clone(), "required_role")?,
+            required_permission: rt(row.clone(), "required_permission")?,
+            allow_bots: rb(row.clone(), "allow_bots")?,
+            strip_prefix: rb(row.clone(), "strip_prefix")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn create_proxy_app(
+    tenant_id: str,
+    slug: str,
+    name: str,
+    external_host: str,
+    upstream_url: str,
+    required_role: str,
+    required_permission: str,
+    allow_bots: bool,
+    strip_prefix: bool,
+    now: u64,
+) -> ProxyApp needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let clean_slug = ascii_lower(slug.trim())
+    if clean_slug.is_empty() || clean_slug.contains("/") || clean_slug.contains(" ") {
+        fail .InvalidInput("invalid proxy app slug")
+    }
+    let id = new_id()?
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_proxy_app")?} (id, tenant_id, slug, name, external_host, upstream_url, required_role, required_permission, allow_bots, strip_prefix, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)}, ${ph(d, 8u64)}, ${ph(d, 9u64)}, ${ph(d, 10u64)}, ${ph(d, 11u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(clean_slug.clone()), vtext(name.clone()), vtext(ascii_lower(external_host.trim())), vtext(upstream_url.clone()), vtext(required_role.clone()), vtext(required_permission.clone()), vbool(allow_bots), vbool(strip_prefix), vbig(now)],
+    )?
+    ProxyApp {
+        id,
+        tenant_id: tenant_id.clone(),
+        slug: clean_slug,
+        name: name.clone(),
+        external_host: ascii_lower(external_host.trim()),
+        upstream_url: upstream_url.clone(),
+        required_role: required_role.clone(),
+        required_permission: required_permission.clone(),
+        allow_bots,
+        strip_prefix,
+        created_at: now,
+    }
+}
+
+pub fn delete_proxy_app(tenant_id: str, app_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let n = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_proxy_app")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(app_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("proxy app not found")
+    }
+}
+
+pub fn find_proxy_app_by_slug(tenant_id: str, slug: str) -> Option<ProxyApp> needs { neotales.db.Db } fails { CoreError } {
+    let apps = list_proxy_apps(tenant_id)?
+    let target = ascii_lower(slug.trim())
+    for app in apps.view_of() {
+        if app.slug == target {
+            return .Some(app.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_proxy_app_by_host(tenant_id: str, host: str) -> Option<ProxyApp> needs { neotales.db.Db } fails { CoreError } {
+    let apps = list_proxy_apps(tenant_id)?
+    let target = ascii_lower(host.trim())
+    for app in apps.view_of() {
+        if !app.external_host.is_empty() && app.external_host == target {
+            return .Some(app.clone())
+        }
+    }
+    .None
+}

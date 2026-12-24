@@ -1,0 +1,238 @@
+namespace vaelspire.core
+
+@derive(Copy, Eq, Show)
+pub struct Ipv4Cidr {
+    pub network: u32
+    pub mask: u32
+    pub prefix_len: u8
+}
+
+pub fn parse_ipv4(raw: str) -> Option<u32> {
+    let parts = raw.trim().split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let out: u32 = 0u32
+    let i = 0u64
+    while i < 4u64 {
+        let seg = parts[i].trim()
+        if seg.is_empty() || seg.len() > 3u64 {
+            return .None
+        }
+        let n = try { std.num.parse_u64(seg)? } catch { _ => return .None }
+        if n > 255u64 {
+            return .None
+        }
+        out = (out << 8u32) | n.to_u32()
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+pub fn Ipv4Cidr.parse(raw: str) -> Option<Ipv4Cidr> {
+    let trimmed = raw.trim()
+    let slash_idx = try { trimmed.find("/")? } catch { _ => {
+        let ip = parse_ipv4(trimmed)?
+        return .Some(Ipv4Cidr { network: ip, mask: 0xFFFF_FFFFu32, prefix_len: 32u8 })
+    } }
+    let ip_part = "${trimmed[0u64..slash_idx]}"
+    let prefix_part = "${trimmed[(slash_idx + 1u64)..trimmed.len()]}"
+    let ip = parse_ipv4(ip_part)?
+    let p = try { std.num.parse_u64(prefix_part)? } catch { _ => return .None }
+    if p > 32u64 {
+        return .None
+    }
+    let mask: u32 = if p == 0u64 {
+        0u32
+    } else {
+        0xFFFF_FFFFu32 << (32u64 - p).to_u32()
+    }
+    .Some(Ipv4Cidr { network: ip & mask, mask, prefix_len: p.to_u8() })
+}
+
+pub fn Ipv4Cidr.contains(c: Ipv4Cidr, ip_str: str) -> bool {
+    let ip = match parse_ipv4(ip_str) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    (ip & c.mask) == c.network
+}
+
+pub fn is_private_or_loopback_ipv4(ip: u32) -> bool {
+    let b0 = (ip >> 24u32) & 0xFFu32
+    let b1 = (ip >> 16u32) & 0xFFu32
+    // 127.0.0.0/8 loopback
+    if b0 == 127u32 { return true }
+    // 10.0.0.0/8 private
+    if b0 == 10u32 { return true }
+    // 172.16.0.0/12 private
+    if b0 == 172u32 && b1 >= 16u32 && b1 <= 31u32 { return true }
+    // 192.168.0.0/16 private
+    if b0 == 192u32 && b1 == 168u32 { return true }
+    // 169.254.0.0/16 link-local / cloud metadata
+    if b0 == 169u32 && b1 == 254u32 { return true }
+    // 0.0.0.0/8 unspecified
+    if b0 == 0u32 { return true }
+    // 100.64.0.0/10 CGNAT
+    if b0 == 100u32 && b1 >= 64u32 && b1 <= 127u32 { return true }
+    false
+}
+
+pub fn validate_outbound_url(url: str, allow_http: bool, allow_private: bool) -> () fails { CoreError } {
+    let trimmed = url.trim()
+    let lower = ascii_lower(trimmed.clone())
+    let is_https = lower.starts_with("https://")
+    let is_http = lower.starts_with("http://")
+    if !is_https && !(allow_http && is_http) {
+        fail .Ssrf("outbound URL must use https")
+    }
+    let after_scheme: u64 = if is_https { 8u64 } else { 7u64 }
+    let rest = "${trimmed[after_scheme..trimmed.len()]}"
+    let slash_pos = try { rest.find("/")? } catch { _ => rest.len() }
+    let authority = "${rest[0u64..slash_pos]}"
+    if authority.is_empty() {
+        fail .Ssrf("missing host in URL")
+    }
+    if authority.contains("@") {
+        fail .Ssrf("embedded userinfo not permitted in outbound URL")
+    }
+    // Strip port if IPv4 or hostname
+    let host = if authority.starts_with("[") {
+        let close = try { authority.find("]")? } catch { _ => fail .Ssrf("malformed IPv6 host") }
+        "${authority[1u64..close]}"
+    } else {
+        let colon = try { authority.find(":")? } catch { _ => authority.len() }
+        "${authority[0u64..colon]}"
+    }
+    let host_lower = ascii_lower(host.clone())
+    if !allow_private {
+        if host_lower == "localhost" || host_lower.ends_with(".localhost") || host_lower == "::1" || host_lower == "::" {
+            fail .Ssrf("loopback host blocked by SSRF policy")
+        }
+        if parse_ipv4(host_lower) is .Some(ip) {
+            if is_private_or_loopback_ipv4(ip) {
+                fail .Ssrf("private or loopback IP blocked by SSRF policy")
+            }
+        }
+    }
+}
+
+pub fn is_safe_relative_redirect(target: str) -> bool {
+    if target.is_empty() {
+        return false
+    }
+    if !target.starts_with("/") {
+        return false
+    }
+    if target.starts_with("//") || target.starts_with("/\\") {
+        return false
+    }
+    if target.contains("\r") || target.contains("\n") {
+        return false
+    }
+    true
+}
+
+pub fn resolve_client_ip(
+    source: IpSource,
+    peer_ip: str,
+    xff: Option<str>,
+    cf_ip: Option<str>,
+    forwarded: Option<str>,
+    trusted_cidrs: Vec<Ipv4Cidr>,
+) -> str {
+    if source == .Direct {
+        return peer_ip.clone()
+    }
+    let peer_trusted = if trusted_cidrs.is_empty() {
+        false
+    } else {
+        let matched = false
+        for cidr in trusted_cidrs.view_of() {
+            if cidr.contains(peer_ip.clone()) {
+                matched = true
+            }
+        }
+        matched
+    }
+    if !peer_trusted {
+        return peer_ip.clone()
+    }
+    match source {
+        .CfConnectingIp => match cf_ip {
+            .Some(v) => if !v.trim().is_empty() { v.trim() } else { peer_ip.clone() },
+            .None => peer_ip.clone(),
+        },
+        .XForwardedFor => match xff {
+            .Some(v) => {
+                let parts = v.split(",")
+                let idx = parts.len()
+                while idx > 0u64 {
+                    idx = idx - 1u64
+                    let cand = parts[idx].trim()
+                    if cand.is_empty() {
+                        continue
+                    }
+                    let is_proxy = false
+                    for cidr in trusted_cidrs.view_of() {
+                        if cidr.contains(cand.clone()) {
+                            is_proxy = true
+                        }
+                    }
+                    if !is_proxy {
+                        return cand
+                    }
+                }
+                peer_ip.clone()
+            }
+            .None => peer_ip.clone(),
+        },
+        .Forwarded => match forwarded {
+            .Some(v) => {
+                let lower = ascii_lower(v.clone())
+                let idx = try { lower.find("for=")? } catch { _ => return peer_ip.clone() }
+                let after = "${v[(idx + 4u64)..v.len()]}"
+                let end = try { after.find(";")? } catch { _ => after.len() }
+                let cand = "${after[0u64..end]}".trim().replace("\"", "")
+                if cand.is_empty() { peer_ip.clone() } else { cand }
+            }
+            .None => peer_ip.clone(),
+        },
+        .Direct => peer_ip.clone(),
+    }
+}
+
+pub struct AnomalyDetector {
+    pub failure_threshold: u64 = 5u64
+    pub window_secs: u64 = 300u64
+    pub counts: Map<str, u64> = Map.new()
+    pub window_start: Map<str, u64> = Map.new()
+}
+
+pub fn AnomalyDetector.new(threshold: u64, window_secs: u64) -> AnomalyDetector {
+    AnomalyDetector {
+        failure_threshold: threshold,
+        window_secs,
+        counts: Map.new(),
+        window_start: Map.new(),
+    }
+}
+
+/// Records an authentication failure for `key` at `now`. Returns `true` when
+/// the failure count crosses or exceeds `failure_threshold` within `window_secs`.
+pub fn AnomalyDetector.record_failure(mut d: AnomalyDetector, key: str, now: u64) -> bool {
+    let start = d.window_start.lookup(key.clone()) ?? 0u64
+    let count = if start == 0u64 || now >= start + d.window_secs {
+        d.window_start.insert(key.clone(), now)
+        1u64
+    } else {
+        (d.counts.lookup(key.clone()) ?? 0u64) + 1u64
+    }
+    d.counts.insert(key.clone(), count)
+    count >= d.failure_threshold
+}
+
+pub fn AnomalyDetector.reset(mut d: AnomalyDetector, key: str) {
+    let _ = d.counts.remove(key.clone())
+    let _ = d.window_start.remove(key)
+}

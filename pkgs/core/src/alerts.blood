@@ -1,0 +1,65 @@
+namespace vaelspire.core
+
+@derive(Eq, Show)
+pub struct AlertSinkOutcome {
+    pub sink: str
+    pub ok: bool
+    pub error: str
+}
+
+@derive(Eq, Show)
+pub struct AlertDispatchSummary {
+    pub enabled: bool
+    pub succeeded: u64
+    pub failed: u64
+    pub outcomes: Vec<AlertSinkOutcome>
+}
+
+pub fn parse_alert_severity(raw: str) -> str fails { CoreError } {
+    let s = ascii_lower(raw.trim())
+    if s == "info" || s == "warn" || s == "warning" || s == "critical" || s == "error" {
+        if s == "warning" { return "warn" }
+        if s == "error" { return "critical" }
+        return s
+    }
+    fail .InvalidInput("invalid alert severity: ${raw}")
+}
+
+pub fn configured_alert_sinks(cfg: VaelspireConfig) -> Vec<str> {
+    let sinks: Vec<str> = []
+    if cfg.alert_webhook_url is .Some(u) && !u.is_empty() { sinks.push("webhook") }
+    if cfg.alert_slack_url is .Some(u) && !u.is_empty() { sinks.push("slack") }
+    if cfg.alert_discord_url is .Some(u) && !u.is_empty() { sinks.push("discord") }
+    if cfg.alert_ntfy_url is .Some(u) && !u.is_empty() { sinks.push("ntfy") }
+    sinks
+}
+
+pub fn AlertDispatchSummary.to_json(s: AlertDispatchSummary) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"enabled\":")
+    out.push_str(if s.enabled { "true" } else { "false" })
+    out.push_str(",\"succeeded\":")
+    out.push_u64(s.succeeded)
+    out.push_str(",\"failed\":")
+    out.push_u64(s.failed)
+    out.push_str(",\"outcomes\":[")
+    let i = 0u64
+    while i < s.outcomes.len() {
+        if i > 0u64 { out.push_str(",") }
+        let o = s.outcomes[i].clone()
+        out.push_str("{\"sink\":")
+        std.json.push_str(mut out, o.sink)
+        out.push_str(",\"ok\":")
+        out.push_str(if o.ok { "true" } else { "false" })
+        out.push_str(",\"error\":")
+        if o.error.is_empty() {
+            out.push_str("null")
+        } else {
+            std.json.push_str(mut out, o.error)
+        }
+        out.push_str("}")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { _ => "{}" }
+}

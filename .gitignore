@@ -15,6 +15,7 @@ Thumbs.db
 *.pem
 
 # Build and runtime artifacts
+.blood/
 /target/
 dist/
 build/

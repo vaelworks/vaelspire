@@ -1,0 +1,389 @@
+namespace vaelspire.core
+
+@derive(Eq, Show)
+pub struct UserProfile {
+    pub user_id: str
+    pub tenant_id: str
+    pub display_name: str = ""
+    pub given_name: str = ""
+    pub family_name: str = ""
+    pub locale: str = "en-US"
+    pub timezone: str = "UTC"
+    pub avatar_mime: str = ""
+    pub avatar_b64: str = ""
+    pub deleted_at: u64 = 0u64
+    pub updated_at: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct UserEmail {
+    pub id: str
+    pub tenant_id: str
+    pub user_id: str
+    pub email: str
+    pub verified: bool
+    pub is_primary: bool
+    pub created_at: u64
+}
+
+@derive(Eq, Show)
+pub struct UserPhone {
+    pub id: str
+    pub tenant_id: str
+    pub user_id: str
+    pub phone: str
+    pub label: str
+    pub verified: bool
+    pub is_primary: bool
+    pub created_at: u64
+}
+
+@derive(Eq, Show)
+pub struct UserAddress {
+    pub id: str
+    pub tenant_id: str
+    pub user_id: str
+    pub label: str
+    pub street: str
+    pub city: str
+    pub state_region: str
+    pub postal_code: str
+    pub country: str
+    pub is_primary: bool
+    pub created_at: u64
+}
+
+@derive(Eq, Show)
+pub struct TenantProfilePolicy {
+    pub tenant_id: str
+    pub allow_avatar_upload: bool = true
+    pub allow_secondary_emails: bool = true
+    pub allow_phones: bool = true
+    pub allow_addresses: bool = true
+    pub inactivity_days: u64 = 0u64
+    pub forensic_hash_enabled: bool = true
+    pub updated_at: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct ForensicRecord {
+    pub id: str
+    pub tenant_id: str
+    pub user_id: str
+    pub email_hash: str
+    pub reason: str
+    pub recorded_at: u64
+}
+
+pub fn get_user_profile(tenant_id: str, user_id: str) -> UserProfile needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT display_name, given_name, family_name, locale, timezone, avatar_mime, avatar_b64, deleted_at, updated_at FROM ${qi(d, "vs_user_profile")?} WHERE user_id = ${ph(d, 1u64)} AND tenant_id = ${ph(d, 2u64)}",
+        [vtext(user_id.clone()), vtext(tenant_id.clone())],
+    )?
+    if rows.is_empty() {
+        return UserProfile { user_id: user_id.clone(), tenant_id: tenant_id.clone() }
+    }
+    let row = rows[0u64].clone()
+    UserProfile {
+        user_id: user_id.clone(),
+        tenant_id: tenant_id.clone(),
+        display_name: rt(row.clone(), "display_name")?,
+        given_name: rt(row.clone(), "given_name")?,
+        family_name: rt(row.clone(), "family_name")?,
+        locale: rt(row.clone(), "locale")?,
+        timezone: rt(row.clone(), "timezone")?,
+        avatar_mime: rt(row.clone(), "avatar_mime")?,
+        avatar_b64: rt(row.clone(), "avatar_b64")?,
+        deleted_at: ru(row.clone(), "deleted_at")?,
+        updated_at: ru(row, "updated_at")?,
+    }
+}
+
+pub fn save_user_profile(p: UserProfile, now: u64) -> UserProfile needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec("DELETE FROM ${qi(d, "vs_user_profile")?} WHERE user_id = ${ph(d, 1u64)}", [vtext(p.user_id.clone())])?
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_user_profile")?} (user_id, tenant_id, display_name, given_name, family_name, locale, timezone, avatar_mime, avatar_b64, deleted_at, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)}, ${ph(d, 8u64)}, ${ph(d, 9u64)}, ${ph(d, 10u64)}, ${ph(d, 11u64)})",
+        [
+            vtext(p.user_id.clone()),
+            vtext(p.tenant_id.clone()),
+            vtext(p.display_name.clone()),
+            vtext(p.given_name.clone()),
+            vtext(p.family_name.clone()),
+            vtext(p.locale.clone()),
+            vtext(p.timezone.clone()),
+            vtext(p.avatar_mime.clone()),
+            vtext(p.avatar_b64.clone()),
+            vbig(p.deleted_at),
+            vbig(now),
+        ],
+    )?
+    UserProfile {
+        user_id: p.user_id.clone(),
+        tenant_id: p.tenant_id.clone(),
+        display_name: p.display_name.clone(),
+        given_name: p.given_name.clone(),
+        family_name: p.family_name.clone(),
+        locale: p.locale.clone(),
+        timezone: p.timezone.clone(),
+        avatar_mime: p.avatar_mime.clone(),
+        avatar_b64: p.avatar_b64.clone(),
+        deleted_at: p.deleted_at,
+        updated_at: now,
+    }
+}
+
+pub fn soft_delete_user(tenant_id: str, user_id: str, now: u64) -> () needs { neotales.db.Db } fails { CoreError } {
+    let p = get_user_profile(tenant_id.clone(), user_id.clone())?
+    p.deleted_at = now
+    let _ = save_user_profile(p, now)?
+    let d = dialect()
+    db_exec("UPDATE ${qi(d, "auth_user")?} SET disabled = 1 WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}", [vtext(tenant_id.clone()), vtext(user_id.clone())])?
+    db_exec("UPDATE ${qi(d, "auth_session")?} SET revoked_at = ${ph(d, 1u64)} WHERE user_id = ${ph(d, 2u64)} AND revoked_at = 0", [vbig(now), vtext(user_id.clone())])?
+}
+
+pub fn restore_user(tenant_id: str, user_id: str, now: u64) -> () needs { neotales.db.Db } fails { CoreError } {
+    let p = get_user_profile(tenant_id.clone(), user_id.clone())?
+    p.deleted_at = 0u64
+    let _ = save_user_profile(p, now)?
+    let d = dialect()
+    db_exec("UPDATE ${qi(d, "auth_user")?} SET disabled = 0 WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}", [vtext(tenant_id.clone()), vtext(user_id.clone())])?
+}
+
+pub fn list_user_emails(tenant_id: str, user_id: str) -> Vec<UserEmail> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, user_id, email, verified, is_primary, created_at FROM ${qi(d, "vs_user_email")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} ORDER BY created_at ASC",
+        [vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    let out: Vec<UserEmail> = []
+    for row in rows.view_of() {
+        out.push(UserEmail {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            user_id: rt(row.clone(), "user_id")?,
+            email: rt(row.clone(), "email")?,
+            verified: rb(row.clone(), "verified")?,
+            is_primary: rb(row.clone(), "is_primary")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn add_user_email(
+    tenant_id: str,
+    user_id: str,
+    email: str,
+    digest_key: [u8],
+    now: u64,
+) -> (UserEmail, str) needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let norm = ascii_lower(email.trim())
+    if !norm.contains("@") {
+        fail .InvalidInput("invalid email address")
+    }
+    let id = new_id()?
+    let raw_token = random_hex(24u64)?
+    let tok_digest = keyed_digest_hex(digest_key, "vs.email.verify", raw_token.clone())
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_user_email")?} (id, tenant_id, user_id, email, verified, is_primary, verify_token_digest, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, 0, 0, ${ph(d, 5u64)}, ${ph(d, 6u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(norm.clone()), vtext(tok_digest), vbig(now)],
+    )?
+    (UserEmail { id, tenant_id: tenant_id.clone(), user_id: user_id.clone(), email: norm, verified: false, is_primary: false, created_at: now }, raw_token)
+}
+
+pub fn verify_user_email(tenant_id: str, raw_token: str, digest_key: [u8]) -> UserEmail needs { neotales.db.Db } fails { CoreError } {
+    let tok_digest = keyed_digest_hex(digest_key, "vs.email.verify", raw_token)
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, user_id, email, is_primary, created_at FROM ${qi(d, "vs_user_email")?} WHERE tenant_id = ${ph(d, 1u64)} AND verify_token_digest = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(tok_digest)],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("invalid or expired verification token")
+    }
+    let row = rows[0u64].clone()
+    let id = rt(row.clone(), "id")?
+    db_exec("UPDATE ${qi(d, "vs_user_email")?} SET verified = 1, verify_token_digest = '' WHERE id = ${ph(d, 1u64)}", [vtext(id.clone())])?
+    UserEmail {
+        id,
+        tenant_id: rt(row.clone(), "tenant_id")?,
+        user_id: rt(row.clone(), "user_id")?,
+        email: rt(row.clone(), "email")?,
+        verified: true,
+        is_primary: rb(row.clone(), "is_primary")?,
+        created_at: ru(row, "created_at")?,
+    }
+}
+
+pub fn list_user_phones(tenant_id: str, user_id: str) -> Vec<UserPhone> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, user_id, phone, label, verified, is_primary, created_at FROM ${qi(d, "vs_user_phone")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} ORDER BY created_at ASC",
+        [vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    let out: Vec<UserPhone> = []
+    for row in rows.view_of() {
+        out.push(UserPhone {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            user_id: rt(row.clone(), "user_id")?,
+            phone: rt(row.clone(), "phone")?,
+            label: rt(row.clone(), "label")?,
+            verified: rb(row.clone(), "verified")?,
+            is_primary: rb(row.clone(), "is_primary")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn add_user_phone(tenant_id: str, user_id: str, phone: str, label: str, now: u64) -> UserPhone needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    if phone.trim().is_empty() { fail .InvalidInput("phone is required") }
+    let id = new_id()?
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_user_phone")?} (id, tenant_id, user_id, phone, label, verified, is_primary, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, 0, 0, ${ph(d, 6u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(phone.trim()), vtext(label.clone()), vbig(now)],
+    )?
+    UserPhone { id, tenant_id: tenant_id.clone(), user_id: user_id.clone(), phone: phone.trim(), label: label.clone(), verified: false, is_primary: false, created_at: now }
+}
+
+pub fn list_user_addresses(tenant_id: str, user_id: str) -> Vec<UserAddress> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, user_id, label, street, city, region, postal_code, country, is_primary, created_at FROM ${qi(d, "vs_user_address")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} ORDER BY created_at ASC",
+        [vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    let out: Vec<UserAddress> = []
+    for row in rows.view_of() {
+        out.push(UserAddress {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            user_id: rt(row.clone(), "user_id")?,
+            label: rt(row.clone(), "label")?,
+            street: rt(row.clone(), "street")?,
+            city: rt(row.clone(), "city")?,
+            state_region: rt(row.clone(), "region")?,
+            postal_code: rt(row.clone(), "postal_code")?,
+            country: rt(row.clone(), "country")?,
+            is_primary: rb(row.clone(), "is_primary")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn add_user_address(
+    tenant_id: str,
+    user_id: str,
+    label: str,
+    street: str,
+    city: str,
+    state_region: str,
+    postal_code: str,
+    country: str,
+    now: u64,
+) -> UserAddress needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let id = new_id()?
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_user_address")?} (id, tenant_id, user_id, label, street, city, region, postal_code, country, is_primary, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)}, ${ph(d, 8u64)}, ${ph(d, 9u64)}, 0, ${ph(d, 10u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(label.clone()), vtext(street.clone()), vtext(city.clone()), vtext(state_region.clone()), vtext(postal_code.clone()), vtext(country.clone()), vbig(now)],
+    )?
+    UserAddress {
+        id,
+        tenant_id: tenant_id.clone(),
+        user_id: user_id.clone(),
+        label: label.clone(),
+        street: street.clone(),
+        city: city.clone(),
+        state_region: state_region.clone(),
+        postal_code: postal_code.clone(),
+        country: country.clone(),
+        is_primary: false,
+        created_at: now,
+    }
+}
+
+pub fn get_profile_policy(tenant_id: str) -> TenantProfilePolicy needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT allow_avatar_upload, allow_secondary_emails, allow_phones, allow_addresses, inactivity_days, forensic_hash_enabled, updated_at FROM ${qi(d, "vs_tenant_profile_policy")?} WHERE tenant_id = ${ph(d, 1u64)}",
+        [vtext(tenant_id.clone())],
+    )?
+    if rows.is_empty() {
+        return TenantProfilePolicy { tenant_id: tenant_id.clone() }
+    }
+    let row = rows[0u64].clone()
+    TenantProfilePolicy {
+        tenant_id: tenant_id.clone(),
+        allow_avatar_upload: rb(row.clone(), "allow_avatar_upload")?,
+        allow_secondary_emails: rb(row.clone(), "allow_secondary_emails")?,
+        allow_phones: rb(row.clone(), "allow_phones")?,
+        allow_addresses: rb(row.clone(), "allow_addresses")?,
+        inactivity_days: ru(row.clone(), "inactivity_days")?,
+        forensic_hash_enabled: rb(row.clone(), "forensic_hash_enabled")?,
+        updated_at: ru(row, "updated_at")?,
+    }
+}
+
+pub fn save_profile_policy(p: TenantProfilePolicy, now: u64) -> TenantProfilePolicy needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec("DELETE FROM ${qi(d, "vs_tenant_profile_policy")?} WHERE tenant_id = ${ph(d, 1u64)}", [vtext(p.tenant_id.clone())])?
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_tenant_profile_policy")?} (tenant_id, allow_avatar_upload, allow_secondary_emails, allow_phones, allow_addresses, inactivity_days, forensic_hash_enabled, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)}, ${ph(d, 8u64)})",
+        [vtext(p.tenant_id.clone()), vbool(p.allow_avatar_upload), vbool(p.allow_secondary_emails), vbool(p.allow_phones), vbool(p.allow_addresses), vbig(p.inactivity_days), vbool(p.forensic_hash_enabled), vbig(now)],
+    )?
+    TenantProfilePolicy {
+        tenant_id: p.tenant_id.clone(),
+        allow_avatar_upload: p.allow_avatar_upload,
+        allow_secondary_emails: p.allow_secondary_emails,
+        allow_phones: p.allow_phones,
+        allow_addresses: p.allow_addresses,
+        inactivity_days: p.inactivity_days,
+        forensic_hash_enabled: p.forensic_hash_enabled,
+        updated_at: now,
+    }
+}
+
+pub fn record_forensic_hash(
+    tenant_id: str,
+    user_id: str,
+    email: str,
+    reason: str,
+    digest_key: [u8],
+    now: u64,
+) -> ForensicRecord needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let id = new_id()?
+    let hash = keyed_digest_hex(digest_key, "vs.forensic.email", ascii_lower(email.trim()))
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_forensic_identity_hash")?} (id, tenant_id, user_id, email_hash, reason, recorded_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(hash.clone()), vtext(reason.clone()), vbig(now)],
+    )?
+    ForensicRecord { id, tenant_id: tenant_id.clone(), user_id: user_id.clone(), email_hash: hash, reason: reason.clone(), recorded_at: now }
+}
+
+pub fn forensic_lookup_email(tenant_id: str, email: str, digest_key: [u8]) -> Vec<ForensicRecord> needs { neotales.db.Db } fails { CoreError } {
+    let hash = keyed_digest_hex(digest_key, "vs.forensic.email", ascii_lower(email.trim()))
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, user_id, email_hash, reason, recorded_at FROM ${qi(d, "vs_forensic_identity_hash")?} WHERE tenant_id = ${ph(d, 1u64)} AND email_hash = ${ph(d, 2u64)} ORDER BY recorded_at DESC",
+        [vtext(tenant_id.clone()), vtext(hash)],
+    )?
+    let out: Vec<ForensicRecord> = []
+    for row in rows.view_of() {
+        out.push(ForensicRecord {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            user_id: rt(row.clone(), "user_id")?,
+            email_hash: rt(row.clone(), "email_hash")?,
+            reason: rt(row.clone(), "reason")?,
+            recorded_at: ru(row.clone(), "recorded_at")?,
+        })
+    }
+    out
+}

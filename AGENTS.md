@@ -1,36 +1,29 @@
-# AGENTS.md — Vaelspire Engineering Rules
+# Vaelspire (Blood workspace)
 
-## 1. Periodic `laravel-rust` Upstream Watch (Every Few Days)
+This repository on the `blood` branch is a [Blood](https://github.com/anomalyco/blood) workspace.
+The legacy Rust implementation is preserved in the `archive/rust` git tag.
 
-- **Cadence:** Every few days, check `crates.io` (`laravel-rust`) and `https://github.com/laravel/rust-framework` for new releases (current baseline: `0.2.0`).
-- **Action on New Releases:**
-  1. Inspect release notes, `Cargo.toml` feature flags, and API diffs against `docs/laravel-rust-audit.md`.
-  2. Update the pinned `laravel-rust` version in workspace `Cargo.toml` and `Cargo.lock`.
-  3. Adapt `vaelx-laravel-*` and `vaelspire*` for any breaking changes and verify `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
-  4. Verify whether any audited gap (e.g., `unsafe` usage in `dotenv.rs`, SQLx coupling, bcrypt-only hashing, unjittered client retry) was fixed upstream or still requires our `vaelx-laravel-*` replacement.
+## Layout
 
-## 2. Branch & Submodule Hygiene
+- `pkgs/core` — `vaelspire.core`: configuration, conditional multi-dialect `vs_*` migrations, security (IPv4 CIDR, SSRF guard, client IP resolution, anomaly detector), Prometheus metrics, claim mapping, branding, mail providers, media validation, alerting, RBAC + groups + app sync, bots & email rules, extended profiles & forensics, GDPR export/erasure, org policy/domains/IdPs/SCIM tokens/HRD, proxy apps, and portal/admin queries.
+- `pkgs/protocols` — `vaelspire.protocols`: OIDC 1.0 & OAuth 2.0 store/discovery/JWKS/signing key derivation, Agent OAuth (RFC 8628 Device Flow, agent sessions, JTI revocation), SAML 2.0 IdP/SP metadata/certs/assertions, SCIM 2.0 Users & Groups, and LDAP/WS-Fed/direct-JWT federation helpers.
+- `pkgs/server` — `vaelspire.server`: `VaelspireApp` (`neotales.web.WebApp` layer), relocatable route groups (`auth_prefix`, `oidc_prefix`, `api_prefix`, `ui_prefix`), `/ui-config.json`, `/forward-auth`, and zero-socket `TestClient` integration tests.
+- `pkgs/cli` — `vaelspire.cli`: the `vaelspire` CLI binary (`vaelspire.cli.main`).
+- `pkgs/e2e` — `vaelspire.e2e`: standalone prebuilt cross-platform E2E binary (`vaelspire.e2e.main`) executed natively on Linux, macOS, and Windows runners without compiler toolchains.
+- `vendor/blood` — git submodule from `neotales/blood` (branch `dev`).
+- `ui/` — Obsidian Forge SvelteKit 3 + Vite 8 + TypeScript 6 console UI.
 
-- **`archive`:** Orphaned snapshot of the legacy codebase. Treat as read-only reference.
-- **`dev`:** Clean mainline. **NEVER** commit `.gitmodules` or `submodules/` into `dev`.
-- **`prototype`:** Active prototyping branch where submodules (`submodules/rs-db`, `submodules/rs-retry`, etc.) and extraction-candidate crates live. When crates stabilize, extract them to their own repositories (`neotales/vaelx-auth`, `neotales/vaelx-laravel`, etc.) before promoting changes to `dev`.
+## Blood skill required
 
-## 3. Crate Taxonomy & Dependency DAG
+Read the Blood skill (`anomalyco/blood` `skills/blood/SKILL.md`) before editing any `.blood` file, `package.blood`, or `workspace.blood`.
 
-Dependencies MUST flow strictly downward:
+## Verification Gate
 
-- **`neotales-*`** — Lower-level, runtime- and framework-agnostic primitives (`neotales-dbapi`, `neotales-migration`, `neotales-config`, `neotales-retry`, `neotales-resilience`, `neotales-notification-sinks`).
-- **`vaelx-*`** — Reusable application primitives and shared modules (`vaelx-auth-core`, `vaelx-auth-migrations`, `vaelx-auth`, `vaelx-auth-dbapi`, `vaelx-auth-oidc`, `vaelx-auth-verify`).
-  - **Hard Rule:** `vaelx-*` crates MUST NOT depend on `laravel-rust` (or Axum/Actix). Other frameworks must be able to use `vaelx-auth*` directly and ignore `vaelx-laravel-auth`.
-- **`vaelx-laravel-*`** — Laravel for Rust integration (`vaelx-laravel-config`, `vaelx-laravel-resilience`, `vaelx-laravel-dbapi`, `vaelx-laravel-auth`).
-- **`vaelspire*`** — Vaelspire-specific application, UI, and CLI (`vaelspire-app`, `vaelspire-cli`).
-
-## 4. Coding & Architecture Standards
-
-- **`#![forbid(unsafe_code)]`** in every workspace crate. Never call Laravel's unsafe `.env` global exporter (`dotenv::export`); load bootstrap config with `neotales-config` and pass via `Application::configure().replace_env(...)`.
-- **Disable `laravel-rust`'s `database` feature:** Always depend on `laravel-rust` with `default-features = false` (never enable `database` / SQLx). Use `neotales-dbapi` + `neotales-migration` + `vaelx-laravel-dbapi` instead.
-- **Conditional Migrations:** `vaelx-auth-migrations` MUST keep per-feature migration modules separate so applications only create tables for enabled auth features without checksum drift.
-- **Relocatable Routes:** All `vaelx-laravel-*` and `vaelspire*` route registrars MUST register relative paths so callers can mount them at root (`/`) or behind any `.prefix(...)` / middleware group.
-- **UI Continuity:** Use SvelteKit 3 + Vite 8 + TypeScript 6 (`~6.0.3`) + `shadcn-svelte` + `@lucide/svelte` + Theme System v2 (`obsidian-forge` default `#0c0a09`, `parchment-forge` light pair, zero cyan `HSL 165°–205°` / `OKLCH 172°–238°`), preserving the Obsidian Forge palette (`#0c0a09`, `#dc2626`, `#ea580c`, `#f59e0b`) and dragon-spire emblem.
-- **Repository:** Hosted at `github.com/vaelworks/vaelspire`.
-- **Verification Gate:** Every change must pass `vjs eng/check.ts` (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `pnpm --dir ui run check/lint/test/build`).
+```sh
+blood check pkgs/core pkgs/protocols pkgs/server pkgs/cli pkgs/e2e
+blood test pkgs/core pkgs/protocols pkgs/server
+blood lint pkgs/core pkgs/protocols pkgs/server pkgs/cli pkgs/e2e
+blood build vaelspire.cli.main -o dist/vaelspire
+blood build vaelspire.e2e.main -o dist/vaelspire-e2e
+./dist/vaelspire-e2e
+```

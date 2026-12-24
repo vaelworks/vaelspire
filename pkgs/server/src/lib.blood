@@ -1,0 +1,5 @@
+namespace vaelspire.server
+
+pub fn server_version() -> str {
+    vaelspire.core.VERSION
+}

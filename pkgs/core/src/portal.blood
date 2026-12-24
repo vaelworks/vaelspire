@@ -1,0 +1,116 @@
+namespace vaelspire.core
+
+@derive(Eq, Show)
+pub struct AdminDashboardSummary {
+    pub tenant_id: str
+    pub users_total: u64
+    pub active_sessions_total: u64
+    pub oidc_clients_total: u64
+    pub roles_total: u64
+    pub groups_total: u64
+    pub proxy_apps_total: u64
+    pub org_idps_total: u64
+}
+
+@derive(Eq, Show)
+pub struct AdminUserSummary {
+    pub id: str
+    pub tenant_id: str
+    pub email: str
+    pub email_verified: bool
+    pub disabled: bool
+    pub created_at: u64
+    pub last_login_at: u64
+}
+
+@derive(Eq, Show)
+pub struct TenantSummary {
+    pub id: str
+    pub name: str
+    pub created_at: u64
+}
+
+priv fn count_rows(sql: str, params: Vec<neotales.db.Value>) -> u64 needs { neotales.db.Db } fails { CoreError } {
+    let rows = db_query(sql, params)?
+    if rows.is_empty() { return 0u64 }
+    ru(rows[0u64].clone(), "cnt")?
+}
+
+pub fn get_admin_dashboard(tenant_id: str, now: u64) -> AdminDashboardSummary needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let users = count_rows("SELECT COUNT(*) AS cnt FROM ${qi(d, "auth_user")?} WHERE tenant_id = ${ph(d, 1u64)}", [vtext(tenant_id.clone())])?
+    let sessions = count_rows("SELECT COUNT(*) AS cnt FROM ${qi(d, "auth_session")?} WHERE tenant_id = ${ph(d, 1u64)} AND revoked_at = 0 AND expires_at > ${ph(d, 2u64)}", [vtext(tenant_id.clone()), vbig(now)])?
+    let clients = try { count_rows("SELECT COUNT(*) AS cnt FROM ${qi(d, "vs_oidc_client")?} WHERE tenant_id = ${ph(d, 1u64)}", [vtext(tenant_id.clone())])? } catch { _ => 0u64 }
+    let roles = try { count_rows("SELECT COUNT(*) AS cnt FROM ${qi(d, "vs_app_role")?} WHERE tenant_id = ${ph(d, 1u64)}", [vtext(tenant_id.clone())])? } catch { _ => 0u64 }
+    let groups = try { count_rows("SELECT COUNT(*) AS cnt FROM ${qi(d, "vs_group")?} WHERE tenant_id = ${ph(d, 1u64)}", [vtext(tenant_id.clone())])? } catch { _ => 0u64 }
+    let proxies = try { count_rows("SELECT COUNT(*) AS cnt FROM ${qi(d, "vs_proxy_app")?} WHERE tenant_id = ${ph(d, 1u64)}", [vtext(tenant_id.clone())])? } catch { _ => 0u64 }
+    let idps = try { count_rows("SELECT COUNT(*) AS cnt FROM ${qi(d, "vs_org_idp")?} WHERE tenant_id = ${ph(d, 1u64)}", [vtext(tenant_id.clone())])? } catch { _ => 0u64 }
+
+    AdminDashboardSummary {
+        tenant_id: tenant_id.clone(),
+        users_total: users,
+        active_sessions_total: sessions,
+        oidc_clients_total: clients,
+        roles_total: roles,
+        groups_total: groups,
+        proxy_apps_total: proxies,
+        org_idps_total: idps,
+    }
+}
+
+pub fn list_tenant_users(tenant_id: str, limit: u64, offset: u64) -> Vec<AdminUserSummary> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let capped = if limit == 0u64 || limit > 500u64 { 50u64 } else { limit }
+    let rows = db_query(
+        "SELECT id, tenant_id, email, email_verified, disabled, created_at, last_login_at FROM ${qi(d, "auth_user")?} WHERE tenant_id = ${ph(d, 1u64)} ORDER BY created_at DESC LIMIT ${ph(d, 2u64)} OFFSET ${ph(d, 3u64)}",
+        [vtext(tenant_id.clone()), vbig(capped), vbig(offset)],
+    )?
+    let out: Vec<AdminUserSummary> = []
+    for row in rows.view_of() {
+        out.push(AdminUserSummary {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            email: rt(row.clone(), "email")?,
+            email_verified: rb(row.clone(), "email_verified")?,
+            disabled: rb(row.clone(), "disabled")?,
+            created_at: ru(row.clone(), "created_at")?,
+            last_login_at: ru(row.clone(), "last_login_at")?,
+        })
+    }
+    out
+}
+
+pub fn get_tenant_user(tenant_id: str, user_id: str) -> AdminUserSummary needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, email, email_verified, disabled, created_at, last_login_at FROM ${qi(d, "auth_user")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("user not found")
+    }
+    let row = rows[0u64].clone()
+    AdminUserSummary {
+        id: rt(row.clone(), "id")?,
+        tenant_id: rt(row.clone(), "tenant_id")?,
+        email: rt(row.clone(), "email")?,
+        email_verified: rb(row.clone(), "email_verified")?,
+        disabled: rb(row.clone(), "disabled")?,
+        created_at: ru(row.clone(), "created_at")?,
+        last_login_at: ru(row, "last_login_at")?,
+    }
+}
+
+pub fn list_tenants() -> Vec<TenantSummary> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query("SELECT id, name, created_at FROM ${qi(d, "auth_tenant")?} ORDER BY created_at ASC", [])?
+    let out: Vec<TenantSummary> = []
+    for row in rows.view_of() {
+        out.push(TenantSummary {
+            id: rt(row.clone(), "id")?,
+            name: rt(row.clone(), "name")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}

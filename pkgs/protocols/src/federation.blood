@@ -1,0 +1,58 @@
+namespace vaelspire.protocols
+
+// Enterprise federation helpers: LDAP RFC 4515 filter escaping, WS-Federation
+// passive requestor URL builder, and direct JWT IdP verification.
+
+pub fn ldap_escape_filter_value(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        let ch = raw.byte(i)
+        if ch == 92u8 {
+            out.push_str("\\5c")
+        } else if ch == 42u8 {
+            out.push_str("\\2a")
+        } else if ch == 40u8 {
+            out.push_str("\\28")
+        } else if ch == 41u8 {
+            out.push_str("\\29")
+        } else if ch == 0u8 {
+            out.push_str("\\00")
+        } else {
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub fn ldap_build_user_filter(template: str, username: str) -> str {
+    let escaped = ldap_escape_filter_value(username)
+    let tmpl: str = if template.trim().is_empty() {
+        "(uid={username})"
+    } else {
+        template.clone()
+    }
+    tmpl.replace("{username}", escaped)
+}
+
+pub fn wsfed_build_signin_url(endpoint: str, realm: str, reply_url: str, wctx: str) -> str {
+    let sep: str = if endpoint.contains("?") { "&" } else { "?" }
+    "${endpoint}${sep}wa=wsignin1.0&wtrealm=${realm}&wreply=${reply_url}&wctx=${wctx}"
+}
+
+pub fn verify_direct_jwt_assertion(
+    token: str,
+    verifier: neotales.auth.JwtVerifier,
+    expected_issuer: str,
+    now: u64,
+) -> neotales.auth.VerifiedToken fails { vaelspire.core.CoreError } {
+    let claims = try { verifier.verify(token, now)? } catch { _ => fail .Forbidden("invalid or expired JWT assertion") }
+    if !expected_issuer.is_empty() {
+        let iss = claims.iss.clone() ?? ""
+        if iss != expected_issuer {
+            fail .Forbidden("JWT issuer mismatch")
+        }
+    }
+    claims
+}

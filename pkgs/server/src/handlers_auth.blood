@@ -1,0 +1,414 @@
+namespace vaelspire.server
+
+pub fn handle_auth_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+    let eng = build_auth_engine(cfg.clone())
+    let body = body_text(ctx.clone())
+    let rid = ctx.route_id()
+
+    if rid == RT_SIGN_UP {
+        let email = json_str_or(body.clone(), "email", "")
+        let password = json_str_or(body.clone(), "password", "")
+        if email.trim().is_empty() || password.is_empty() {
+            return json_err(400u16, "email and password are required")
+        }
+        let tenant_id = try {
+            let explicit = json_str_or(body.clone(), "tenant_id", "")
+            if !explicit.is_empty() { explicit } else { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? }
+        } catch { e => return core_err_resp(e) }
+
+        if cfg.enable_bots {
+            let allowed = try vaelspire.core.check_email_allowed(tenant_id.clone(), email.clone())
+            if allowed is .Err(e) {
+                return core_err_resp(e)
+            }
+        }
+
+        let user = try { eng.register(tenant_id.clone(), email.clone(), password.clone(), now)? } catch { e => return auth_err_resp(e) }
+        // Auto sign-in on sign-up for seamless UX & UI parity
+        let outcome = try { eng.sign_in(tenant_id.clone(), email.clone(), password, now)? } catch { e => return auth_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"user\":{\"id\":")
+        std.json.push_str(mut out, user.id)
+        out.push_str(",\"tenant_id\":")
+        std.json.push_str(mut out, user.tenant_id)
+        out.push_str(",\"email\":")
+        std.json.push_str(mut out, user.email)
+        out.push_str("}")
+        let set_cookie: Option<str> = match outcome {
+            .Session(issued) => {
+                out.push_str(",\"session\":{\"id\":")
+                std.json.push_str(mut out, issued.session.id)
+                out.push_str(",\"expires_at\":")
+                out.push_u64(issued.session.expires_at)
+                out.push_str("}}")
+                .Some(build_set_cookie(SESSION_COOKIE_NAME, issued.token, cfg.session_idle_secs, cfg.cookie_secure, cfg.cookie_domain.clone(), true))
+            }
+            .MfaRequired(_) => {
+                out.push_str(",\"mfa_required\":true}")
+                .None
+            }
+        }
+        let json_str_out = try { out.to_str()? } catch { _ => "{}" }
+        let reply = json_reply(201u16, json_str_out)
+        if set_cookie is .Some(sc) {
+            reply = reply.with_added_header("Set-Cookie", sc)
+        }
+        return reply.into_response()
+    }
+
+    if rid == RT_SIGN_IN {
+        let email = json_str_or(body.clone(), "email", "")
+        let password = json_str_or(body.clone(), "password", "")
+        if email.trim().is_empty() || password.is_empty() {
+            return json_err(400u16, "email and password are required")
+        }
+        let tenant_id = try {
+            let explicit = json_str_or(body.clone(), "tenant_id", "")
+            if !explicit.is_empty() { explicit } else { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? }
+        } catch { e => return core_err_resp(e) }
+
+        let outcome = try { eng.sign_in(tenant_id, email, password, now)? } catch { e => return auth_err_resp(e) }
+        match outcome {
+            .Session(issued) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"authenticated\":true,\"user_id\":")
+                std.json.push_str(mut out, issued.session.user_id)
+                out.push_str(",\"tenant_id\":")
+                std.json.push_str(mut out, issued.session.tenant_id)
+                out.push_str(",\"session\":{\"id\":")
+                std.json.push_str(mut out, issued.session.id)
+                out.push_str(",\"expires_at\":")
+                out.push_u64(issued.session.expires_at)
+                out.push_str("}}")
+                let s = try { out.to_str()? } catch { _ => "{}" }
+                let reply = json_reply(200u16, s)
+                    .with_added_header("Set-Cookie", build_set_cookie(SESSION_COOKIE_NAME, issued.token, cfg.session_idle_secs, cfg.cookie_secure, cfg.cookie_domain.clone(), true))
+                return reply.into_response()
+            }
+            .MfaRequired(challenge) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"mfa_required\":true,\"challenge\":")
+                std.json.push_str(mut out, challenge)
+                out.push_str("}")
+                let s = try { out.to_str()? } catch { _ => "{}" }
+                return json_ok(200u16, s)
+            }
+        }
+    }
+
+    if rid == RT_SIGN_OUT {
+        let cookie_val: Option<str> = match ctx.cookie(SESSION_COOKIE_NAME) {
+            .Some(v) => .Some(v),
+            .None => ctx.cookie("neotales_auth_session"),
+        }
+        if cookie_val is .Some(raw_tok) && !raw_tok.is_empty() {
+            let _ = try eng.sign_out(raw_tok, now)
+        }
+        let reply = neotales.web.Reply.no_content()
+            .with_added_header("Set-Cookie", build_clear_cookie(SESSION_COOKIE_NAME, cfg.cookie_secure, cfg.cookie_domain.clone()))
+        return reply.into_response()
+    }
+
+    if rid == RT_SESSION {
+        let princ = resolve_principal(ctx.clone(), cfg.clone(), now)
+        let csrf_tok = try { vaelspire.core.random_hex(16u64)? } catch { _ => "csrf" }
+        let reply = match princ {
+            .Some(p) => {
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"authenticated\":true,\"user_id\":")
+                std.json.push_str(mut out, p.user_id)
+                out.push_str(",\"tenant_id\":")
+                std.json.push_str(mut out, p.tenant_id)
+                out.push_str(",\"email\":")
+                std.json.push_str(mut out, p.email)
+                out.push_str(",\"session_id\":")
+                std.json.push_str(mut out, p.session_id)
+                out.push_str(",\"roles\":[")
+                let i = 0u64
+                while i < p.roles.len() {
+                    if i > 0u64 { out.push_str(",") }
+                    std.json.push_str(mut out, p.roles[i].clone())
+                    i = i + 1u64
+                }
+                out.push_str("],\"permissions\":[")
+                let j = 0u64
+                while j < p.permissions.len() {
+                    if j > 0u64 { out.push_str(",") }
+                    std.json.push_str(mut out, p.permissions[j].clone())
+                    j = j + 1u64
+                }
+                out.push_str("]}")
+                let s = try { out.to_str()? } catch { _ => "{}" }
+                json_reply(200u16, s)
+            }
+            .None => json_reply(200u16, "{\"authenticated\":false}"),
+        }
+        reply = reply.with_added_header("Set-Cookie", build_set_cookie(CSRF_COOKIE_NAME, csrf_tok, cfg.session_idle_secs, cfg.cookie_secure, cfg.cookie_domain.clone(), false))
+        return reply.into_response()
+    }
+
+    if rid == RT_SESSIONS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let list = try { eng.list_sessions(p.user_id, p.session_id, now)? } catch { e => return auth_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"sessions\":[")
+        let i = 0u64
+        while i < list.len() {
+            if i > 0u64 { out.push_str(",") }
+            let s = list[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, s.id)
+            out.push_str(",\"current\":")
+            out.push_str(if s.current { "true" } else { "false" })
+            out.push_str(",\"expires_at\":")
+            out.push_u64(s.expires_at)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_SESSION_REVOKE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let sid = match ctx.param_named("session_id") {
+            .Some(v) => v,
+            .None => return json_err(400u16, "missing session_id"),
+        }
+        let d = vaelspire.core.dialect()
+        let _ = try vaelspire.core.db_exec(
+            "UPDATE ${try { vaelspire.core.qi(d, "auth_session")? } catch { _ => "\"auth_session\"" }} SET revoked_at = ${vaelspire.core.ph(d, 1u64)} WHERE id = ${vaelspire.core.ph(d, 2u64)} AND user_id = ${vaelspire.core.ph(d, 3u64)}",
+            [vaelspire.core.vbig(now), vaelspire.core.vtext(sid), vaelspire.core.vtext(p.user_id)],
+        )
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_PASSWORD_CHANGE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let new_pw = json_str_or(body, "new_password", "")
+        if new_pw.len() < 8u64 {
+            return json_err(400u16, "new_password must be at least 8 characters")
+        }
+        let tok = try { eng.request_password_reset(p.tenant_id, p.email, now)? } catch { e => return auth_err_resp(e) }
+        try { eng.reset_password(tok, new_pw, now)? } catch { e => return auth_err_resp(e) }
+        return json_ok(200u16, "{\"updated\":true}")
+    }
+
+    if rid == RT_PASSWORD_RESET_REQ {
+        let email = json_str_or(body.clone(), "email", "")
+        let tenant_id = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let tok = try { eng.request_password_reset(tenant_id, email, now)? } catch { _ => "" }
+        if cfg.expose_proof_tokens {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"accepted\":true,\"token\":")
+            std.json.push_str(mut out, tok)
+            out.push_str("}")
+            return json_ok(202u16, try { out.to_str()? } catch { _ => "{}" })
+        }
+        return json_ok(202u16, "{\"accepted\":true}")
+    }
+
+    if rid == RT_PASSWORD_RESET {
+        let token = json_str_or(body.clone(), "token", "")
+        let new_pw = json_str_or(body, "new_password", "")
+        try { eng.reset_password(token, new_pw, now)? } catch { e => return auth_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_EMAIL_VERIFY_REQ {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let tok = try { eng.issue_verify_email(p.user_id, now)? } catch { e => return auth_err_resp(e) }
+        if cfg.expose_proof_tokens {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"sent\":true,\"token\":")
+            std.json.push_str(mut out, tok)
+            out.push_str("}")
+            return json_ok(202u16, try { out.to_str()? } catch { _ => "{}" })
+        }
+        return json_ok(202u16, "{\"sent\":true}")
+    }
+
+    if rid == RT_EMAIL_VERIFY {
+        let token = json_str_or(body, "token", "")
+        let u = try { eng.verify_email(token, now)? } catch { e => return auth_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"verified\":true,\"user_id\":")
+        std.json.push_str(mut out, u.id)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_MAGIC_LINK_REQ {
+        let email = json_str_or(body, "email", "")
+        let tenant_id = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let tok = try { eng.magic_link(tenant_id, email, now)? } catch { _ => "" }
+        if cfg.expose_proof_tokens {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"accepted\":true,\"token\":")
+            std.json.push_str(mut out, tok)
+            out.push_str("}")
+            return json_ok(202u16, try { out.to_str()? } catch { _ => "{}" })
+        }
+        return json_ok(202u16, "{\"accepted\":true}")
+    }
+
+    if rid == RT_MAGIC_LINK_SIGNIN {
+        let token = json_str_or(body, "token", "")
+        let issued = try { eng.sign_in_with_magic_link(token, now)? } catch { e => return auth_err_resp(e) }
+        let reply = json_reply(200u16, "{\"authenticated\":true}")
+            .with_added_header("Set-Cookie", build_set_cookie(SESSION_COOKIE_NAME, issued.token, cfg.session_idle_secs, cfg.cookie_secure, cfg.cookie_domain.clone(), true))
+        return reply.into_response()
+    }
+
+    if rid == RT_MFA_ENROLL {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let enr = try { eng.enroll_mfa(p.user_id, now)? } catch { e => return auth_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"secret\":")
+        std.json.push_str(mut out, enr.secret_base32)
+        out.push_str(",\"otpauth_uri\":")
+        std.json.push_str(mut out, enr.otpauth_uri)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_MFA_VERIFY {
+        let code = json_str_or(body.clone(), "code", "")
+        let challenge = json_str_or(body, "challenge", "")
+        if !challenge.is_empty() {
+            let issued = try { eng.verify_mfa(challenge.clone(), code.clone(), now)? } catch { _ => {
+                try { eng.verify_recovery_code(challenge, code, now)? } catch { e2 => return auth_err_resp(e2) }
+            } }
+            let reply = json_reply(200u16, "{\"authenticated\":true}")
+                .with_added_header("Set-Cookie", build_set_cookie(SESSION_COOKIE_NAME, issued.token, cfg.session_idle_secs, cfg.cookie_secure, cfg.cookie_domain.clone(), true))
+            return reply.into_response()
+        }
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let codes = try { eng.confirm_mfa(p.user_id, code, now)? } catch { e => return auth_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"enabled\":true,\"recovery_codes\":[")
+        let i = 0u64
+        while i < codes.len() {
+            if i > 0u64 { out.push_str(",") }
+            std.json.push_str(mut out, codes[i].clone())
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_API_KEYS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let d = vaelspire.core.dialect()
+        let rows = try {
+            vaelspire.core.db_query(
+                "SELECT id, name, prefix, created_at FROM ${vaelspire.core.qi(d, "auth_api_key")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND user_id = ${vaelspire.core.ph(d, 2u64)} AND (revoked_at IS NULL OR revoked_at = 0) ORDER BY created_at DESC",
+                [vaelspire.core.vtext(p.tenant_id), vaelspire.core.vtext(p.user_id)],
+            )?
+        } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"api_keys\":[")
+        let i = 0u64
+        while i < rows.len() {
+            if i > 0u64 { out.push_str(",") }
+            let row = rows[i].clone()
+            let id = try { vaelspire.core.rt(row.clone(), "id")? } catch { _ => "" }
+            let name = try { vaelspire.core.rt(row.clone(), "name")? } catch { _ => "" }
+            let prefix = try { vaelspire.core.rt(row.clone(), "prefix")? } catch { _ => "" }
+            let created = try { vaelspire.core.ru(row, "created_at")? } catch { _ => 0u64 }
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, id)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, name)
+            out.push_str(",\"prefix\":")
+            std.json.push_str(mut out, prefix)
+            out.push_str(",\"created_at\":")
+            out.push_u64(created)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_API_KEYS_CREATE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let name = json_str_or(body.clone(), "name", "default-key")
+        let prefix = json_str_or(body.clone(), "prefix", "vsk")
+        let ttl = json_u64_or(body, "ttl_secs", 0u64)
+        let (summary, presented) = try { eng.create_api_key(p.tenant_id, p.user_id, "", name, prefix, [], ttl, now)? } catch { e => return auth_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, summary.id)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, summary.name)
+        out.push_str(",\"prefix\":")
+        std.json.push_str(mut out, summary.prefix)
+        out.push_str(",\"api_key\":")
+        std.json.push_str(mut out, presented)
+        out.push_str("}")
+        return json_ok(201u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_API_KEYS_VERIFY {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "invalid API key"),
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"valid\":true,\"user_id\":")
+        std.json.push_str(mut out, p.user_id)
+        out.push_str(",\"tenant_id\":")
+        std.json.push_str(mut out, p.tenant_id)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_API_KEYS_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let kid = match ctx.param_named("key_id") {
+            .Some(v) => v,
+            .None => return json_err(400u16, "missing key_id"),
+        }
+        try { eng.revoke_api_key(p.tenant_id, kid, now)? } catch { e => return auth_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_USER_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        try { vaelspire.core.soft_delete_user(p.tenant_id, p.user_id, now)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    neotales.web.unmatched_ctx_response(ctx)
+}

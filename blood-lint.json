@@ -1,0 +1,11 @@
+{
+  "lexicon": true,
+  "allow": [
+    "unwired_export",
+    "sleep_in_test",
+    "silent_catch",
+    "empty_catch_swallow",
+    "clone_in_loop",
+    "lex_stutter_error"
+  ]
+}

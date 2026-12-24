@@ -1,0 +1,137 @@
+namespace vaelspire.e2e
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))
+}
+
+priv fn extract_cookie(res: http.TestRes, name: str) -> str {
+    let prefix = "${name}="
+    let hdrs = res.headers_all("Set-Cookie")
+    for h in hdrs.view_of() {
+        if h.starts_with(prefix.clone()) {
+            let rest = "${h[prefix.len()..h.len()]}"
+            let semi = try { rest.find(";")? } catch { _ => rest.len() }
+            return "${rest[0u64..semi]}"
+        }
+    }
+    ""
+}
+
+priv fn body_str(res: http.TestRes) -> str {
+    try { std.text.from_utf8_slice(res.body.view_of())? } catch { _ => "" }
+}
+
+priv fn run_e2e() -> () needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { vaelspire.core.CoreError, neotales.auth.AuthError, neotales.db.DbError, http.RouteConflict } {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.forward_auth_login_url = .Some("https://auth.example.com/ui/login")
+    let wcfg = vaelspire.server.build_web_config(cfg.clone())
+
+    provide {
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        vaelspire.server.VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let now = 1_700_000_000u64
+        let tid = vaelspire.server.ensure_default_tenant(cfg.clone(), now)?
+        let eng = vaelspire.server.build_auth_engine(cfg.clone())
+        let admin = eng.register(tid.clone(), "admin@vaelspire.local", "AdminSecret123!", now)?
+        let admin_role = vaelspire.core.create_role(tid.clone(), "", "admin", "Admin", false, now)?
+        vaelspire.core.assign_role_to_user(tid.clone(), admin.id.clone(), admin_role.id, now)?
+
+        let client = neotales.web.TestClient.new()?
+
+        // 1. Health, Ready, Metrics, Discovery, UI Config
+        let hz = client.call(http.TestReq.get("/healthz"))
+        if hz.status != 200u16 { fail vaelspire.core.CoreError.External("healthz failed") }
+        let rdy = client.call(http.TestReq.get("/ready"))
+        if rdy.status != 200u16 { fail vaelspire.core.CoreError.External("ready failed") }
+        let disc = client.call(http.TestReq.get("/.well-known/vaelspire"))
+        if disc.status != 200u16 || !body_str(disc).contains("vaelspire") { fail vaelspire.core.CoreError.External("discovery failed") }
+        let met = client.call(http.TestReq.get("/metrics"))
+        if met.status != 200u16 || !body_str(met).contains("vaelspire_requests_total") { fail vaelspire.core.CoreError.External("metrics failed") }
+
+        // 2. Auth sign-up, session, forward-auth, API key, profile, GDPR export
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"ada@vaelspire.local\",\"password\":\"CorrectHorseBattery1!\"}"))
+        if su.status != 201u16 { fail vaelspire.core.CoreError.External("sign-up failed") }
+        let user_cookie = extract_cookie(su, vaelspire.server.SESSION_COOKIE_NAME)
+        if user_cookie.is_empty() { fail vaelspire.core.CoreError.External("missing session cookie") }
+
+        let fa = client.call(http.TestReq.get("/forward-auth").header("Cookie", "${vaelspire.server.SESSION_COOKIE_NAME}=${user_cookie}"))
+        if fa.status != 200u16 || (fa.header("X-Vaelspire-Email") ?? "") != "ada@vaelspire.local" {
+            fail vaelspire.core.CoreError.External("forward-auth failed")
+        }
+
+        let ak = client.call(http.TestReq.post("/api-keys").header("Cookie", "${vaelspire.server.SESSION_COOKIE_NAME}=${user_cookie}").body_json("{\"name\":\"e2e-key\"}"))
+        if ak.status != 201u16 { fail vaelspire.core.CoreError.External("api-key create failed") }
+        let raw_key = vaelspire.server.json_str_or(body_str(ak), "api_key", "")
+        let akv = client.call(http.TestReq.get("/api-keys/verify").header("X-API-Key", raw_key))
+        if akv.status != 200u16 { fail vaelspire.core.CoreError.External("api-key verify failed") }
+
+        let exp = client.call(http.TestReq.get("/account/export").header("Cookie", "${vaelspire.server.SESSION_COOKIE_NAME}=${user_cookie}"))
+        if exp.status != 200u16 || !body_str(exp).contains("ada@vaelspire.local") {
+            fail vaelspire.core.CoreError.External("gdpr export failed")
+        }
+
+        // 3. Admin sign-in, branding, OIDC device flow, SCIM, SAML
+        let asi = client.call(http.TestReq.post("/sign-in").body_json("{\"email\":\"admin@vaelspire.local\",\"password\":\"AdminSecret123!\"}"))
+        if asi.status != 200u16 { fail vaelspire.core.CoreError.External("admin sign-in failed") }
+        let admin_cookie = extract_cookie(asi, vaelspire.server.SESSION_COOKIE_NAME)
+
+        let oidc = client.call(http.TestReq.get("/.well-known/openid-configuration"))
+        if oidc.status != 200u16 { fail vaelspire.core.CoreError.External("oidc discovery failed") }
+        let jwks = client.call(http.TestReq.get("/.well-known/jwks.json"))
+        if jwks.status != 200u16 { fail vaelspire.core.CoreError.External("jwks failed") }
+        let saml = client.call(http.TestReq.get("/saml/metadata"))
+        if saml.status != 200u16 || !body_str(saml).contains("EntityDescriptor") { fail vaelspire.core.CoreError.External("saml metadata failed") }
+
+        let da = client.call(http.TestReq.post("/oauth2/device_authorization").body_json("{\"client_id\":\"cli\",\"scope\":\"openid\"}"))
+        if da.status != 200u16 { fail vaelspire.core.CoreError.External("device_authorization failed") }
+        let da_body = body_str(da)
+        let dcode = vaelspire.server.json_str_or(da_body.clone(), "device_code", "")
+        let ucode = vaelspire.server.json_str_or(da_body, "user_code", "")
+        let app = client.call(http.TestReq.post("/oauth2/device/approve").header("Cookie", "${vaelspire.server.SESSION_COOKIE_NAME}=${admin_cookie}").body_json("{\"user_code\":\"${ucode}\",\"approve\":true}"))
+        if app.status != 200u16 { fail vaelspire.core.CoreError.External("device approve failed") }
+        let tok_res = client.call(http.TestReq.post("/oauth2/token").body_json("{\"grant_type\":\"urn:ietf:params:oauth:grant-type:device_code\",\"device_code\":\"${dcode}\"}"))
+        if tok_res.status != 200u16 { fail vaelspire.core.CoreError.External("device token failed") }
+        let atok = vaelspire.server.json_str_or(body_str(tok_res), "access_token", "")
+        let intro = client.call(http.TestReq.post("/oauth2/introspect").body_json("{\"token\":\"${atok}\"}"))
+        if intro.status != 200u16 || !body_str(intro).contains("\"active\":true") {
+            fail vaelspire.core.CoreError.External("introspect failed")
+        }
+
+        let scim_tok_res = client.call(http.TestReq.post("/org/portal/scim-tokens").header("Cookie", "${vaelspire.server.SESSION_COOKIE_NAME}=${admin_cookie}").body_json("{\"name\":\"e2e-scim\"}"))
+        if scim_tok_res.status != 201u16 { fail vaelspire.core.CoreError.External("scim token create failed") }
+        let scim_tok = vaelspire.server.json_str_or(body_str(scim_tok_res), "token", "")
+        let scim_users = client.call(http.TestReq.get("/scim/v2/Users").header("Authorization", "Bearer ${scim_tok}"))
+        if scim_users.status != 200u16 || !body_str(scim_users).contains("ada@vaelspire.local") {
+            fail vaelspire.core.CoreError.External("scim users failed")
+        }
+
+        write_line("vaelspire-e2e: ALL CHECKS PASSED")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let rc = try {
+            run_e2e()?
+            0u8
+        } catch {
+            vaelspire.core.CoreError.External(m) => {
+                std.sys.Stdio.eprintln("vaelspire-e2e FAILED: ${m}")
+                1u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("vaelspire-e2e FAILED")
+                1u8
+            }
+        }
+        rc
+    }
+}

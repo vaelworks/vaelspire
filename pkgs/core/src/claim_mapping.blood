@@ -1,0 +1,70 @@
+namespace vaelspire.core
+
+@derive(Eq, Show)
+pub struct ClaimRule {
+    pub source_claim: str
+    pub op: str
+    pub match_value: str
+    pub target_role: str = ""
+    pub target_group: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ClaimMappingResult {
+    pub roles: Vec<str>
+    pub groups: Vec<str>
+    pub matched_rules: u64
+}
+
+pub fn eval_claim_op(op: str, actual: str, expected: str) -> bool {
+    let op_l = ascii_lower(op.trim())
+    if op_l == "equals" || op_l == "eq" || op_l == "==" {
+        return actual == expected
+    }
+    if op_l == "equals_ignore_case" || op_l == "ieq" {
+        return ascii_lower(actual) == ascii_lower(expected)
+    }
+    if op_l == "prefix" || op_l == "starts_with" {
+        return actual.starts_with(expected)
+    }
+    if op_l == "suffix" || op_l == "ends_with" {
+        return actual.ends_with(expected)
+    }
+    if op_l == "contains" {
+        return actual.contains(expected)
+    }
+    if op_l == "exists" || op_l == "present" {
+        return !actual.is_empty()
+    }
+    false
+}
+
+pub fn evaluate_claim_mapping(claims: Map<str, Vec<str>>, rules: Vec<ClaimRule>) -> ClaimMappingResult {
+    let roles: Vec<str> = []
+    let groups: Vec<str> = []
+    let matched: u64 = 0u64
+
+    for rule in rules.view_of() {
+        let vals = match claims.lookup(rule.source_claim.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let hit = false
+        for val in vals.view_of() {
+            if eval_claim_op(rule.op.clone(), val.clone(), rule.match_value.clone()) {
+                hit = true
+            }
+        }
+        if hit {
+            matched = matched + 1u64
+            if !rule.target_role.is_empty() && !roles.contains(rule.target_role.clone()) {
+                roles.push(rule.target_role.clone())
+            }
+            if !rule.target_group.is_empty() && !groups.contains(rule.target_group.clone()) {
+                groups.push(rule.target_group.clone())
+            }
+        }
+    }
+
+    ClaimMappingResult { roles, groups, matched_rules: matched }
+}

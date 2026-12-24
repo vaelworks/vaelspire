@@ -1,0 +1,294 @@
+namespace vaelspire.core
+
+@derive(Copy, Eq, Show)
+pub enum EmailPolicy {
+    AllowPublic
+    BusinessDomainsOnly
+    VerifiedDomainsOnly
+}
+
+pub fn EmailPolicy.as_str(p: EmailPolicy) -> str {
+    match p {
+        .AllowPublic => "allow_public",
+        .BusinessDomainsOnly => "business_domains_only",
+        .VerifiedDomainsOnly => "verified_domains_only",
+    }
+}
+
+pub fn EmailPolicy.parse(raw: str) -> Option<EmailPolicy> {
+    let s = ascii_lower(raw.trim())
+    if s == "allow_public" { return .Some(.AllowPublic) }
+    if s == "business_domains_only" { return .Some(.BusinessDomainsOnly) }
+    if s == "verified_domains_only" { return .Some(.VerifiedDomainsOnly) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct OrgPolicy {
+    pub tenant_id: str
+    pub email_policy: EmailPolicy = .AllowPublic
+    pub session_sliding: bool = true
+    pub session_idle_secs: u64 = 86_400u64
+    pub session_absolute_secs: u64 = 604_800u64
+    pub break_glass_enabled: bool = true
+    pub updated_at: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct OrgDomain {
+    pub id: str
+    pub tenant_id: str
+    pub domain: str
+    pub txt_token: str
+    pub verified: bool
+    pub verified_at: u64
+    pub created_at: u64
+}
+
+@derive(Eq, Show)
+pub struct OrgIdp {
+    pub id: str
+    pub tenant_id: str
+    pub name: str
+    pub protocol: str
+    pub issuer_url: str
+    pub client_id: str
+    pub client_secret: str
+    pub scopes: str
+    pub domains_json: str
+    pub claim_mapping_json: str
+    pub extra_config_json: str
+    pub enabled: bool
+    pub auto_provision: bool
+    pub created_at: u64
+    pub updated_at: u64
+}
+
+@derive(Eq, Show)
+pub struct HomeRealmResult {
+    pub action: str
+    pub idp_id: str
+    pub idp_name: str
+    pub protocol: str
+    pub break_glass_allowed: bool
+}
+
+pub fn load_org_policy(tenant_id: str) -> OrgPolicy needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT email_policy, session_sliding, session_idle_secs, session_absolute_secs, break_glass_enabled, updated_at FROM ${qi(d, "vs_org_policy")?} WHERE tenant_id = ${ph(d, 1u64)}",
+        [vtext(tenant_id.clone())],
+    )?
+    if rows.is_empty() {
+        return OrgPolicy { tenant_id: tenant_id.clone() }
+    }
+    let row = rows[0u64].clone()
+    let ep = EmailPolicy.parse(rt(row.clone(), "email_policy")?) ?? .AllowPublic
+    OrgPolicy {
+        tenant_id: tenant_id.clone(),
+        email_policy: ep,
+        session_sliding: rb(row.clone(), "session_sliding")?,
+        session_idle_secs: ru(row.clone(), "session_idle_secs")?,
+        session_absolute_secs: ru(row.clone(), "session_absolute_secs")?,
+        break_glass_enabled: rb(row.clone(), "break_glass_enabled")?,
+        updated_at: ru(row, "updated_at")?,
+    }
+}
+
+pub fn save_org_policy(p: OrgPolicy, now: u64) -> OrgPolicy needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec("DELETE FROM ${qi(d, "vs_org_policy")?} WHERE tenant_id = ${ph(d, 1u64)}", [vtext(p.tenant_id.clone())])?
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_org_policy")?} (tenant_id, email_policy, session_sliding, session_idle_secs, session_absolute_secs, break_glass_enabled, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)})",
+        [vtext(p.tenant_id.clone()), vtext(p.email_policy.as_str()), vbool(p.session_sliding), vbig(p.session_idle_secs), vbig(p.session_absolute_secs), vbool(p.break_glass_enabled), vbig(now)],
+    )?
+    OrgPolicy {
+        tenant_id: p.tenant_id.clone(),
+        email_policy: p.email_policy,
+        session_sliding: p.session_sliding,
+        session_idle_secs: p.session_idle_secs,
+        session_absolute_secs: p.session_absolute_secs,
+        break_glass_enabled: p.break_glass_enabled,
+        updated_at: now,
+    }
+}
+
+pub fn list_org_domains(tenant_id: str) -> Vec<OrgDomain> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, domain, txt_token, verified, verified_at, created_at FROM ${qi(d, "vs_org_domain")?} WHERE tenant_id = ${ph(d, 1u64)} ORDER BY domain ASC",
+        [vtext(tenant_id.clone())],
+    )?
+    let out: Vec<OrgDomain> = []
+    for row in rows.view_of() {
+        out.push(OrgDomain {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            domain: rt(row.clone(), "domain")?,
+            txt_token: rt(row.clone(), "txt_token")?,
+            verified: rb(row.clone(), "verified")?,
+            verified_at: ru(row.clone(), "verified_at")?,
+            created_at: ru(row.clone(), "created_at")?,
+        })
+    }
+    out
+}
+
+pub fn add_org_domain(tenant_id: str, domain: str, now: u64) -> OrgDomain needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let dom = ascii_lower(domain.trim())
+    if dom.is_empty() || !dom.contains(".") || dom.contains(" ") {
+        fail .InvalidInput("invalid domain name")
+    }
+    let id = new_id()?
+    let tok = "vaelspire-verify=${random_hex(16u64)?}"
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_org_domain")?} (id, tenant_id, domain, txt_token, verified, verified_at, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, 0, 0, ${ph(d, 5u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(dom.clone()), vtext(tok.clone()), vbig(now)],
+    )?
+    OrgDomain { id, tenant_id: tenant_id.clone(), domain: dom, txt_token: tok, verified: false, verified_at: 0u64, created_at: now }
+}
+
+pub fn mark_org_domain_verified(tenant_id: str, domain_id: str, now: u64) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let n = db_exec_rows(
+        "UPDATE ${qi(d, "vs_org_domain")?} SET verified = 1, verified_at = ${ph(d, 1u64)} WHERE tenant_id = ${ph(d, 2u64)} AND id = ${ph(d, 3u64)}",
+        [vbig(now), vtext(tenant_id.clone()), vtext(domain_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("domain not found")
+    }
+}
+
+pub fn list_org_idps(tenant_id: str) -> Vec<OrgIdp> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, name, protocol, issuer_url, client_id, client_secret, scopes, domains_json, claim_mapping_json, extra_config_json, enabled, auto_provision, created_at, updated_at FROM ${qi(d, "vs_org_idp")?} WHERE tenant_id = ${ph(d, 1u64)} ORDER BY name ASC",
+        [vtext(tenant_id.clone())],
+    )?
+    let out: Vec<OrgIdp> = []
+    for row in rows.view_of() {
+        out.push(OrgIdp {
+            id: rt(row.clone(), "id")?,
+            tenant_id: rt(row.clone(), "tenant_id")?,
+            name: rt(row.clone(), "name")?,
+            protocol: rt(row.clone(), "protocol")?,
+            issuer_url: rt(row.clone(), "issuer_url")?,
+            client_id: rt(row.clone(), "client_id")?,
+            client_secret: rt(row.clone(), "client_secret")?,
+            scopes: rt(row.clone(), "scopes")?,
+            domains_json: rt(row.clone(), "domains_json")?,
+            claim_mapping_json: rt(row.clone(), "claim_mapping_json")?,
+            extra_config_json: rt(row.clone(), "extra_config_json")?,
+            enabled: rb(row.clone(), "enabled")?,
+            auto_provision: rb(row.clone(), "auto_provision")?,
+            created_at: ru(row.clone(), "created_at")?,
+            updated_at: ru(row.clone(), "updated_at")?,
+        })
+    }
+    out
+}
+
+pub fn create_org_idp(
+    tenant_id: str,
+    name: str,
+    protocol: str,
+    issuer_url: str,
+    client_id: str,
+    client_secret: str,
+    scopes: str,
+    domains_json: str,
+    claim_mapping_json: str,
+    extra_config_json: str,
+    enabled: bool,
+    auto_provision: bool,
+    now: u64,
+) -> OrgIdp needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let proto = ascii_lower(protocol.trim())
+    if proto != "oidc" && proto != "azure_ad" && proto != "saml" && proto != "ldap" && proto != "wsfed" && proto != "jwt" {
+        fail .InvalidInput("unsupported IdP protocol: ${protocol}")
+    }
+    let id = new_id()?
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_org_idp")?} (id, tenant_id, name, protocol, issuer_url, client_id, client_secret, scopes, domains_json, claim_mapping_json, extra_config_json, enabled, auto_provision, created_at, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, ${ph(d, 7u64)}, ${ph(d, 8u64)}, ${ph(d, 9u64)}, ${ph(d, 10u64)}, ${ph(d, 11u64)}, ${ph(d, 12u64)}, ${ph(d, 13u64)}, ${ph(d, 14u64)}, ${ph(d, 15u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(name.clone()), vtext(proto.clone()), vtext(issuer_url.clone()), vtext(client_id.clone()), vtext(client_secret.clone()), vtext(scopes.clone()), vtext(domains_json.clone()), vtext(claim_mapping_json.clone()), vtext(extra_config_json.clone()), vbool(enabled), vbool(auto_provision), vbig(now), vbig(now)],
+    )?
+    OrgIdp {
+        id,
+        tenant_id: tenant_id.clone(),
+        name: name.clone(),
+        protocol: proto,
+        issuer_url: issuer_url.clone(),
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        scopes: scopes.clone(),
+        domains_json: domains_json.clone(),
+        claim_mapping_json: claim_mapping_json.clone(),
+        extra_config_json: extra_config_json.clone(),
+        enabled,
+        auto_provision,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub fn delete_org_idp(tenant_id: str, idp_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let n = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_org_idp")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(idp_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("upstream IdP not found")
+    }
+}
+
+pub fn create_scim_token(tenant_id: str, name: str, digest_key: [u8], now: u64) -> (str, str) needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
+    let id = new_id()?
+    let raw = "vs_scim_${random_hex(24u64)?}"
+    let dig = keyed_digest_hex(digest_key, "vs.scim.token", raw.clone())
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_scim_token")?} (id, tenant_id, name, token_digest, revoked, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, 0, ${ph(d, 5u64)})",
+        [vtext(id.clone()), vtext(tenant_id.clone()), vtext(name.clone()), vtext(dig), vbig(now)],
+    )?
+    (id, raw)
+}
+
+pub fn verify_scim_token(raw_token: str, digest_key: [u8]) -> Option<str> needs { neotales.db.Db } fails { CoreError } {
+    let dig = keyed_digest_hex(digest_key, "vs.scim.token", raw_token)
+    let d = dialect()
+    let rows = db_query(
+        "SELECT tenant_id FROM ${qi(d, "vs_scim_token")?} WHERE token_digest = ${ph(d, 1u64)} AND revoked = 0",
+        [vtext(dig)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(rt(rows[0u64].clone(), "tenant_id")?)
+}
+
+pub fn discover_home_realm(tenant_id: str, email: str) -> HomeRealmResult needs { neotales.db.Db } fails { CoreError } {
+    let dom = email_domain(email)
+    let policy = load_org_policy(tenant_id.clone())?
+    let idps = list_org_idps(tenant_id)?
+    for idp in idps.view_of() {
+        if idp.enabled && !dom.is_empty() && idp.domains_json.contains("\"${dom}\"") {
+            return HomeRealmResult {
+                action: "sso",
+                idp_id: idp.id.clone(),
+                idp_name: idp.name.clone(),
+                protocol: idp.protocol.clone(),
+                break_glass_allowed: policy.break_glass_enabled,
+            }
+        }
+    }
+    HomeRealmResult {
+        action: "password",
+        idp_id: "",
+        idp_name: "",
+        protocol: "local",
+        break_glass_allowed: true,
+    }
+}

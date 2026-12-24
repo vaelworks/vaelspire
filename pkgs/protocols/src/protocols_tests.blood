@@ -1,0 +1,181 @@
+namespace vaelspire.protocols
+
+test "oidc signing keys, discovery, protected resource, and client CRUD" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+    } {
+        let now = 1_700_000_000u64
+        let cfg = vaelspire.core.VaelspireConfig.for_testing()
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+
+        let _k384 = derive_oidc_signing_key(cfg.digest_key.view_of(), .Es384)?
+        let _k256 = derive_oidc_signing_key(cfg.digest_key.view_of(), .Es256)?
+        let _ked = derive_oidc_signing_key(cfg.digest_key.view_of(), .EdDsa)?
+        let _prov = build_oidc_provider(cfg.clone())?
+
+        let disc = render_oidc_discovery_json(cfg.clone())
+        assert disc.contains("\"issuer\":\"http://127.0.0.1:8080\"")
+        assert disc.contains("\"pushed_authorization_request_endpoint\"")
+        assert disc.contains("\"device_authorization_endpoint\"")
+        assert disc.contains("\"backchannel_logout_supported\":true")
+
+        let prm = render_protected_resource_metadata_json(cfg.clone())
+        assert prm.contains("\"authorization_servers\"")
+
+        let (cli, secret_opt) = create_oidc_client(
+            "t1",
+            "Portal Web",
+            true,
+            "[\"https://app.example.com/cb\"]",
+            "[\"openid\",\"email\"]",
+            "[\"authorization_code\",\"refresh_token\"]",
+            true,
+            "https://app.example.com/logout",
+            cfg.digest_key.view_of(),
+            now,
+        )?
+        assert secret_opt.is_some()
+        assert list_oidc_clients("t1")?.len() == 1u64
+
+        update_oidc_client_lifecycle("t1", cli.client_id.clone(), true, "security audit", true, true, now)?
+        let listed = list_oidc_clients("t1")?
+        assert listed[0u64].suspended
+        assert listed[0u64].allow_device_flow
+
+        delete_oidc_client("t1", cli.client_id)?
+        assert list_oidc_clients("t1")?.is_empty()
+    }
+}
+
+test "agent oauth device flow, agent sessions, and jti revocation" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+    } {
+        let now = 1_700_000_000u64
+        let cfg = vaelspire.core.VaelspireConfig.for_testing()
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+
+        let dev = start_device_authorization("t1", "cli-app", "openid profile", "https://api.example.com", cfg.digest_key.view_of(), now)?
+        let insp = inspect_device_code(dev.user_code.clone())?
+        assert insp.status == "pending"
+
+        // Polling while pending fails with authorization_pending
+        let pending_res = try poll_device_code(dev.device_code.clone(), cfg.digest_key.view_of(), now + 5u64)
+        assert pending_res.is_err()
+
+        approve_device_code(dev.user_code.clone(), "u1", true)?
+        let polled = poll_device_code(dev.device_code.clone(), cfg.digest_key.view_of(), now + 10u64)?
+        assert polled.approved_user_id == "u1"
+        assert polled.status == "consumed"
+
+        // Replay poll fails
+        let replay = try poll_device_code(dev.device_code, cfg.digest_key.view_of(), now + 15u64)
+        assert replay.is_err()
+
+        // Agent sessions
+        let grant = create_agent_session("t1", "u1", "agent-1", "read:docs", "https://mcp.example.com", 1800u64, now)?
+        assert list_agent_sessions("t1", "u1")?.len() == 1u64
+        revoke_agent_session("t1", "u1", grant.id)?
+        assert list_agent_sessions("t1", "u1")?[0u64].revoked
+
+        // JTI revocation
+        assert !is_token_jti_revoked("jti-123")?
+        revoke_token_jti("t1", "jti-123", now + 3600u64, now)?
+        assert is_token_jti_revoked("jti-123")?
+    }
+}
+
+test "saml sp, certs, metadata, and assertion xml" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+    } {
+        let now = 1_700_000_000u64
+        let cfg = vaelspire.core.VaelspireConfig.for_testing()
+        vaelspire.core.apply_all_schemas(cfg)?
+
+        let sp = create_saml_sp("t1", "https://sp.example.com/metadata", "https://sp.example.com/acs", "Example SP", "", true, now)?
+        assert list_saml_sps("t1")?.len() == 1u64
+
+        let cert = generate_saml_cert("t1", "Primary 2026", "ES384", now)?
+        activate_saml_cert("t1", cert.id.clone())?
+        let certs = list_saml_certs("t1")?
+        assert certs.len() == 1u64
+        assert certs[0u64].active
+
+        let idp_xml = render_idp_metadata_xml("https://auth.example.com", "https://auth.example.com/saml/sso", "MIIB...")
+        assert idp_xml.contains("EntityDescriptor")
+        assert idp_xml.contains("IDPSSODescriptor")
+        let sp_xml = render_sp_metadata_xml("https://auth.example.com/sp", "https://auth.example.com/acs")
+        assert sp_xml.contains("SPSSODescriptor")
+        let resp_xml = build_saml_assertion_xml("https://auth.example.com", "abc123", sp.entity_id.clone(), sp.acs_url.clone(), "ada@example.com", ["admin", "ops"])
+        assert resp_xml.contains("ada@example.com")
+        assert resp_xml.contains("urn:oasis:names:tc:SAML:2.0:status:Success")
+
+        delete_saml_sp("t1", sp.id)?
+        delete_saml_cert("t1", cert.id)?
+    }
+}
+
+test "scim 2.0 users and groups + ldap/wsfed/jwt federation" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+    } {
+        let now = 1_700_000_000u64
+        let cfg = vaelspire.core.VaelspireConfig.for_testing()
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+
+        let engine = neotales.auth.AuthEngine.new(cfg.digest_key.clone(), cfg.mfa_key.clone(), cfg.mfa_key_id.clone())
+        engine.hasher = neotales.auth.PasswordHasher.fast_for_tests()
+        let tenant = engine.create_tenant("ScimCorp", now)?
+        let user = engine.register(tenant.id.clone(), "grace@scim.example", "CorrectHorseBattery1!", now)?
+        let grp = vaelspire.core.create_group(tenant.id.clone(), "engineers", "Eng", now)?
+        vaelspire.core.add_group_member(grp.id, user.id, now)?
+
+        assert scim_service_provider_config_json().contains("ServiceProviderConfig")
+        let ulist = scim_list_users_json(tenant.id.clone(), .Some("grace@scim.example"))?
+        assert ulist.contains("grace@scim.example")
+        let glist = scim_list_groups_json(tenant.id)?
+        assert glist.contains("engineers")
+
+        // LDAP filter escaping prevents injection
+        let filt = ldap_build_user_filter("(uid={username})", "admin)(|(uid=*)")
+        assert !filt.contains("(|")
+        assert filt.contains("\\29\\28")
+
+        // WS-Fed URL
+        let wsfed = wsfed_build_signin_url("https://adfs.example.com/adfs/ls/", "urn:vaelspire", "https://auth.example.com/cb", "ctx1")
+        assert wsfed.contains("wa=wsignin1.0")
+
+        // Direct JWT verification
+        let secret = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+        let tok = neotales.auth.sign_hs256(secret.view_of(), "k1", "{\"iss\":\"https://ext.idp\",\"sub\":\"u42\",\"exp\":1700003600}")?
+        let verifier = neotales.auth.JwtVerifier.with_algorithms(
+            [neotales.auth.VerifierKey { kid: "k1", alg: .HS256, material: secret }],
+            [.HS256],
+        )
+        let verified = verify_direct_jwt_assertion(tok.clone(), verifier.clone(), "https://ext.idp", now)?
+        assert verified.sub == .Some("u42")
+        let bad_iss = try verify_direct_jwt_assertion(tok, verifier, "https://other.idp", now)
+        assert bad_iss.is_err()
+    }
+}

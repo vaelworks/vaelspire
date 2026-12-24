@@ -1,0 +1,166 @@
+namespace vaelspire.server
+
+// Route ID constants for Vaelspire's WebApp dispatch.
+
+// Auth routes (100..199)
+pub const RT_SIGN_UP: u32 = 100u32
+pub const RT_SIGN_IN: u32 = 101u32
+pub const RT_SIGN_OUT: u32 = 102u32
+pub const RT_SESSION: u32 = 103u32
+pub const RT_SESSIONS_LIST: u32 = 104u32
+pub const RT_SESSION_REVOKE: u32 = 105u32
+pub const RT_PASSWORD_CHANGE: u32 = 106u32
+pub const RT_PASSWORD_RESET_REQ: u32 = 107u32
+pub const RT_PASSWORD_RESET: u32 = 108u32
+pub const RT_EMAIL_VERIFY_REQ: u32 = 109u32
+pub const RT_EMAIL_VERIFY: u32 = 110u32
+pub const RT_MAGIC_LINK_REQ: u32 = 111u32
+pub const RT_MAGIC_LINK_SIGNIN: u32 = 112u32
+pub const RT_MFA_ENROLL: u32 = 113u32
+pub const RT_MFA_VERIFY: u32 = 114u32
+pub const RT_API_KEYS_LIST: u32 = 115u32
+pub const RT_API_KEYS_CREATE: u32 = 116u32
+pub const RT_API_KEYS_VERIFY: u32 = 117u32
+pub const RT_API_KEYS_DELETE: u32 = 118u32
+pub const RT_USER_DELETE: u32 = 119u32
+
+// OIDC & Agent OAuth routes (200..299)
+pub const RT_OIDC_DISCOVERY: u32 = 200u32
+pub const RT_OIDC_AUTH_SERVER: u32 = 222u32
+pub const RT_OIDC_PROTECTED_RESOURCE: u32 = 201u32
+pub const RT_OIDC_PROTECTED_RESOURCE_ROOT: u32 = 223u32
+pub const RT_OIDC_JWKS: u32 = 202u32
+pub const RT_OIDC_AUTHORIZE_GET: u32 = 203u32
+pub const RT_OIDC_AUTHORIZE_POST: u32 = 204u32
+pub const RT_OIDC_PAR: u32 = 205u32
+pub const RT_OIDC_DEVICE_AUTH: u32 = 206u32
+pub const RT_OIDC_DEVICE_INSPECT: u32 = 207u32
+pub const RT_OIDC_DEVICE_APPROVE: u32 = 208u32
+pub const RT_OIDC_TOKEN: u32 = 209u32
+pub const RT_OIDC_USERINFO: u32 = 210u32
+pub const RT_OIDC_INTROSPECT: u32 = 211u32
+pub const RT_OIDC_REVOKE: u32 = 212u32
+pub const RT_OIDC_LOGOUT: u32 = 213u32
+pub const RT_OIDC_REGISTER: u32 = 214u32
+pub const RT_ADMIN_OIDC_LIST: u32 = 215u32
+pub const RT_ADMIN_OIDC_CREATE: u32 = 216u32
+pub const RT_ADMIN_OIDC_LIFECYCLE: u32 = 217u32
+pub const RT_ADMIN_OIDC_DELETE: u32 = 218u32
+pub const RT_AGENT_SESSIONS_LIST: u32 = 219u32
+pub const RT_AGENT_SESSIONS_CREATE: u32 = 220u32
+pub const RT_AGENT_SESSIONS_REVOKE: u32 = 221u32
+
+// Platform, Health, Discovery, Forward-Auth, Branding, Mail (300..399)
+pub const RT_UI_CONFIG: u32 = 300u32
+pub const RT_HEALTHZ: u32 = 301u32
+pub const RT_HEALTH: u32 = 302u32
+pub const RT_READY: u32 = 303u32
+pub const RT_READYZ: u32 = 316u32
+pub const RT_METRICS: u32 = 304u32
+pub const RT_VAELSPIRE_DISCOVERY: u32 = 305u32
+pub const RT_FORWARD_AUTH: u32 = 306u32
+pub const RT_FORWARD_AUTH_POST: u32 = 317u32
+pub const RT_REDIRECT_CHECK: u32 = 307u32
+pub const RT_ADMIN_ALERTS_TEST: u32 = 308u32
+pub const RT_BRANDING_PUBLIC: u32 = 309u32
+pub const RT_BRANDING_ADMIN_GET: u32 = 310u32
+pub const RT_BRANDING_ADMIN_PUT: u32 = 311u32
+pub const RT_BRANDING_ADMIN_DELETE: u32 = 312u32
+pub const RT_MAIL_LIST: u32 = 313u32
+pub const RT_MAIL_CREATE: u32 = 314u32
+pub const RT_MAIL_DELETE: u32 = 315u32
+
+// Portal, Users, Profiles, Forensics, Tenants, GDPR (400..499)
+pub const RT_PORTAL_ME: u32 = 400u32
+pub const RT_PORTAL_APPS: u32 = 401u32
+pub const RT_ADMIN_DASHBOARD: u32 = 402u32
+pub const RT_ADMIN_USERS_LIST: u32 = 403u32
+pub const RT_ADMIN_USERS_GET: u32 = 404u32
+pub const RT_ADMIN_USERS_DELETE: u32 = 405u32
+pub const RT_ADMIN_USERS_RESTORE: u32 = 406u32
+pub const RT_ADMIN_PROFILE_POLICY_GET: u32 = 407u32
+pub const RT_ADMIN_PROFILE_POLICY_PUT: u32 = 408u32
+pub const RT_ADMIN_FORENSICS_LOOKUP: u32 = 409u32
+pub const RT_ACCOUNT_PROFILE_GET: u32 = 410u32
+pub const RT_ACCOUNT_PROFILE_PUT: u32 = 411u32
+pub const RT_ACCOUNT_EMAILS_LIST: u32 = 412u32
+pub const RT_ACCOUNT_EMAILS_ADD: u32 = 413u32
+pub const RT_ACCOUNT_EMAILS_VERIFY: u32 = 414u32
+pub const RT_ACCOUNT_PHONES_LIST: u32 = 415u32
+pub const RT_ACCOUNT_PHONES_ADD: u32 = 416u32
+pub const RT_ACCOUNT_ADDRESSES_LIST: u32 = 417u32
+pub const RT_ACCOUNT_ADDRESSES_ADD: u32 = 418u32
+pub const RT_SUPER_TENANTS_LIST: u32 = 419u32
+pub const RT_SUPER_TENANTS_CREATE: u32 = 420u32
+pub const RT_GDPR_EXPORT: u32 = 421u32
+pub const RT_GDPR_ERASE_SELF: u32 = 422u32
+pub const RT_GDPR_ERASE_ADMIN: u32 = 423u32
+
+// RBAC, Bots, Org, SAML, SCIM, Proxy, UI (500..699)
+pub const RT_RBAC_ROLES_LIST: u32 = 500u32
+pub const RT_RBAC_ROLES_CREATE: u32 = 501u32
+pub const RT_RBAC_ROLES_DELETE: u32 = 502u32
+pub const RT_RBAC_PERMS_LIST: u32 = 503u32
+pub const RT_RBAC_PERMS_CREATE: u32 = 504u32
+pub const RT_RBAC_PERMS_DELETE: u32 = 505u32
+pub const RT_RBAC_ROLE_GRANT_PERM: u32 = 506u32
+pub const RT_RBAC_ROLE_REVOKE_PERM: u32 = 507u32
+pub const RT_RBAC_USER_ASSIGN_ROLE: u32 = 508u32
+pub const RT_RBAC_GROUPS_LIST: u32 = 509u32
+pub const RT_RBAC_GROUPS_CREATE: u32 = 510u32
+pub const RT_RBAC_GROUP_MEMBERS_LIST: u32 = 511u32
+pub const RT_RBAC_GROUP_MEMBER_ADD: u32 = 512u32
+pub const RT_RBAC_GROUP_MEMBER_REMOVE: u32 = 513u32
+pub const RT_RBAC_GROUP_ASSIGN_ROLE: u32 = 514u32
+pub const RT_RBAC_USER_EFFECTIVE: u32 = 515u32
+pub const RT_RBAC_APP_REGISTRY: u32 = 516u32
+pub const RT_RBAC_APP_SYNC: u32 = 517u32
+
+pub const RT_BOTS_EMAIL_RULES_LIST: u32 = 530u32
+pub const RT_BOTS_EMAIL_RULES_CREATE: u32 = 531u32
+pub const RT_BOTS_EMAIL_RULES_DELETE: u32 = 532u32
+pub const RT_BOTS_POLICY_GET: u32 = 533u32
+pub const RT_BOTS_POLICY_PUT: u32 = 534u32
+pub const RT_BOTS_USERS_LIST: u32 = 535u32
+pub const RT_BOTS_SET_KIND: u32 = 536u32
+pub const RT_BOTS_SUSPEND: u32 = 537u32
+
+pub const RT_ORG_DISCOVER: u32 = 550u32
+pub const RT_ORG_POLICY_GET: u32 = 551u32
+pub const RT_ORG_POLICY_PUT: u32 = 552u32
+pub const RT_ORG_DOMAINS_LIST: u32 = 553u32
+pub const RT_ORG_DOMAINS_ADD: u32 = 554u32
+pub const RT_ORG_DOMAINS_VERIFY: u32 = 555u32
+pub const RT_ORG_IDPS_LIST: u32 = 556u32
+pub const RT_ORG_IDPS_CREATE: u32 = 557u32
+pub const RT_ORG_IDPS_DELETE: u32 = 558u32
+pub const RT_ORG_SCIM_TOKENS_CREATE: u32 = 559u32
+
+pub const RT_SAML_METADATA: u32 = 570u32
+pub const RT_SAML_SSO: u32 = 571u32
+pub const RT_SAML_SPS_LIST: u32 = 572u32
+pub const RT_SAML_SPS_CREATE: u32 = 573u32
+pub const RT_SAML_SPS_DELETE: u32 = 574u32
+pub const RT_SAML_CERTS_LIST: u32 = 575u32
+pub const RT_SAML_CERTS_GENERATE: u32 = 576u32
+pub const RT_SAML_CERTS_ACTIVATE: u32 = 577u32
+pub const RT_SAML_CERTS_DELETE: u32 = 578u32
+pub const RT_SAML_SP_METADATA: u32 = 579u32
+
+pub const RT_SCIM_CONFIG: u32 = 590u32
+pub const RT_SCIM_USERS_LIST: u32 = 591u32
+pub const RT_SCIM_USERS_CREATE: u32 = 592u32
+pub const RT_SCIM_USERS_GET: u32 = 593u32
+pub const RT_SCIM_USERS_PATCH: u32 = 594u32
+pub const RT_SCIM_USERS_DELETE: u32 = 595u32
+pub const RT_SCIM_GROUPS_LIST: u32 = 596u32
+pub const RT_SCIM_GROUPS_CREATE: u32 = 597u32
+
+pub const RT_PROXY_APPS_LIST: u32 = 610u32
+pub const RT_PROXY_APPS_CREATE: u32 = 611u32
+pub const RT_PROXY_APPS_DELETE: u32 = 612u32
+pub const RT_OUTPOST: u32 = 613u32
+
+pub const RT_UI_ROOT_REDIRECT: u32 = 690u32
+pub const RT_UI_INDEX: u32 = 691u32
+pub const RT_UI_ASSET: u32 = 692u32
