@@ -246,13 +246,13 @@ jobs:
             codesign --force --sign - "$RUNNER_TEMP/bin/vaelspire"
             codesign --force --sign - "$RUNNER_TEMP/bin/vaelspire-e2e"
           fi
-          "$RUNNER_TEMP/bin/vaelspire-e2e"
           "$RUNNER_TEMP/bin/vaelspire" version
           "$RUNNER_TEMP/bin/vaelspire" keygen
           "$RUNNER_TEMP/bin/vaelspire" routes --json
           "$RUNNER_TEMP/bin/vaelspire" config dump
           "$RUNNER_TEMP/bin/vaelspire" --database-url "sqlite://:memory:" migrate
           "$RUNNER_TEMP/bin/vaelspire" --database-url "sqlite://:memory:" cleanup --json
+          "$RUNNER_TEMP/bin/vaelspire-e2e"
       - name: Run Windows E2E and CLI smoke suite
         if: runner.os == 'Windows'
         shell: pwsh

@@ -136,8 +136,8 @@ if [ "$OS_KIND" = "macos" ]; then
       *) MACOS_CFLAGS+=("$f") ;;
     esac
   done
-  clang -c "${MACOS_CFLAGS[@]}" "$TMPDIR_WORK/merged.bc" -o "$TMPDIR_WORK/obj/merged.o"
-  zig cc -target "$ZIG_TARGET" "$TMPDIR_WORK/obj/merged.o" -o "$OUT"
+  clang -c "${MACOS_CFLAGS[@]}" -O2 "$TMPDIR_WORK/merged.bc" -o "$TMPDIR_WORK/obj/merged.o"
+  zig cc -target "$ZIG_TARGET" -Wl,-stack_size,0x2000000 "$TMPDIR_WORK/obj/merged.o" -o "$OUT"
   file "$OUT" | tee "$TMPDIR_WORK/file.txt"
   grep -qi "$EXPECT_FILE" "$TMPDIR_WORK/file.txt"
 elif [ "$OS_KIND" = "linux" ]; then
