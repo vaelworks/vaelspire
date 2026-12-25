@@ -67,7 +67,7 @@ pub fn derive_oidc_signing_key(digest_key: [u8], alg: vaelspire.core.SigningAlg)
 
 pub fn build_oidc_provider(cfg: vaelspire.core.VaelspireConfig) -> neotales.auth.oidc.OidcProvider fails { vaelspire.core.CoreError } {
     let sk = derive_oidc_signing_key(cfg.digest_key.view_of(), cfg.oidc_signing_alg)?
-    neotales.auth.oidc.OidcProvider.new(cfg.effective_oidc_issuer(), cfg.digest_key.clone(), sk)
+    try { neotales.auth.oidc.OidcProvider.new(cfg.effective_oidc_issuer(), cfg.digest_key.clone(), sk)? } catch { _ => fail .Crypto("failed to initialize OIDC provider") }
 }
 
 pub fn list_oidc_clients(tenant_id: str) -> Vec<StoredOidcClient> needs { neotales.db.Db } fails { vaelspire.core.CoreError } {

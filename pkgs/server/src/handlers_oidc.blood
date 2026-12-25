@@ -79,7 +79,18 @@ pub fn handle_oidc_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vaelspir
             let polled = try { vaelspire.protocols.poll_device_code(dc, cfg.digest_key.view_of(), now)? } catch { e => return json_err(400u16, e.message()) }
             let sk = try { vaelspire.protocols.derive_oidc_signing_key(cfg.digest_key.view_of(), cfg.oidc_signing_alg)? } catch { e => return core_err_resp(e) }
             let jti = try { vaelspire.core.new_id()? } catch { e => return core_err_resp(e) }
-            let tok = try { neotales.auth.oidc.sign_access_token(sk, cfg.effective_oidc_issuer(), polled.approved_user_id, polled.client_id, polled.scope, .None, .Some(polled.tenant_id), now, 3600u64, jti)? } catch { _ => return json_err(500u16, "token signing failed") }
+            let at_in = neotales.auth.oidc.AccessTokenInput {
+                issuer: cfg.effective_oidc_issuer(),
+                subject: polled.approved_user_id,
+                client_id: polled.client_id,
+                scope: polled.scope,
+                email: .None,
+                tenant_id: .Some(polled.tenant_id),
+                now,
+                ttl_secs: 3600u64,
+                jti,
+            }
+            let tok = try { neotales.auth.oidc.sign_access_token(sk, at_in)? } catch { _ => return json_err(500u16, "token signing failed") }
             let out = std.bytes.Bytes.new()
             out.push_str("{\"access_token\":")
             std.json.push_str(mut out, tok)

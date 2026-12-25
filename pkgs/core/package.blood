@@ -9,7 +9,6 @@ Package {
         Dep { name: "neotales.db.sqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "neotales.dotenv" }
         Dep { name: "neotales.notifications", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "neotales.os.env" }
         Dep { name: "neotales.resilience" }
         Dep { name: "neotales.retry" }
         Dep { name: "neotales.uuid", caps: [.Random, .Clock] }

@@ -12,7 +12,6 @@ Workspace {
         "vendor/blood/lib/db/sqlite",
         "vendor/blood/lib/dotenv",
         "vendor/blood/lib/notifications",
-        "vendor/blood/lib/os/env",
         "vendor/blood/lib/resilience",
         "vendor/blood/lib/retry",
         "vendor/blood/lib/uuid",
