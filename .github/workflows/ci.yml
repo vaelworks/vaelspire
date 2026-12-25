@@ -201,7 +201,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Stage 3: Compiler-free native E2E tests on Linux amd64, Linux arm64, macOS arm64, Windows amd64.
+  # Stage 3: Compiler-free native E2E tests on all 6 OS/arch targets.
   # No Blood, Clang, Zig, MSVC, or xwin toolchains are installed on these runners.
   e2e:
     name: e2e (${{ matrix.slug }})
@@ -216,8 +216,12 @@ jobs:
             runner: ubuntu-24.04-arm
           - slug: macos-arm64
             runner: macos-15
+          - slug: macos-amd64
+            runner: macos-15-intel
           - slug: windows-amd64
             runner: windows-2025
+          - slug: windows-arm64
+            runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     permissions:
