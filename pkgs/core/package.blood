@@ -2,22 +2,11 @@ Package {
     name: "vaelspire.core"
     version: "0.1.0"
     deps: [
-        Dep { name: "neotales.auth", caps: [.Random, .Clock] }
-        Dep { name: "neotales.audit" }
-        Dep { name: "neotales.crypto", caps: [.Random] }
-        Dep { name: "neotales.db" }
-        Dep { name: "neotales.db.sqlite", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "neotales.dotenv" }
-        Dep { name: "neotales.notifications", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "neotales.resilience" }
-        Dep { name: "neotales.retry" }
-        Dep { name: "neotales.uuid", caps: [.Random, .Clock] }
-        Dep { name: "neotales.x509" }
-        Dep { name: "neotales.asn1" }
-        Dep { name: "toml", source: .Blood }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "jwt", source: .Blood }
-        Dep { name: "metrics", source: .Blood }
+        Dep { name: "neotales.auth", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/auth" }, caps: [.Random, .Clock] }
+        Dep { name: "neotales.db", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/db/api" } }
+        Dep { name: "neotales.db.sqlite", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/db/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "neotales.dotenv", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/dotenv" } }
+        Dep { name: "neotales.uuid", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/uuid" }, caps: [.Random, .Clock] }
     ]
     caps: [.Random, .Clock, .Fs, .Env, .Net, .Process, .Scheduler, .Stdio]
     test_caps: [.Random, .Clock, .Fs, .Env, .Net, .Process, .Scheduler, .Stdio]

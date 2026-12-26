@@ -1,26 +1,14 @@
 Workspace {
     members: [
         "pkgs/*",
-        "vendor/blood/lib/args",
-        "vendor/blood/lib/asn1",
-        "vendor/blood/lib/audit",
-        "vendor/blood/lib/auth",
-        "vendor/blood/lib/auth/oidc",
-        "vendor/blood/lib/auth/web",
-        "vendor/blood/lib/crypto",
-        "vendor/blood/lib/db/api",
-        "vendor/blood/lib/db/sqlite",
-        "vendor/blood/lib/dotenv",
-        "vendor/blood/lib/notifications",
-        "vendor/blood/lib/resilience",
-        "vendor/blood/lib/retry",
-        "vendor/blood/lib/uuid",
-        "vendor/blood/lib/web",
-        "vendor/blood/lib/x509",
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["neotales.db.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["neotales.auth", "neotales.crypto"], caps: [.Random] }
+        Grant { via: ["neotales.web", "neotales.resilience"], caps: [.Clock, .Random] }
+        Grant { via: ["neotales.web", "neotales.retry"], caps: [.Clock, .Random] }
     ]
 }

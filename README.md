@@ -17,7 +17,6 @@ The previous Rust implementation is preserved on the `archive/rust` tag.
 ## Quickstart
 
 ```sh
-git submodule update --init --recursive
 blood pkg fetch
 blood check pkgs/core pkgs/protocols pkgs/server pkgs/cli pkgs/e2e
 blood test pkgs/core pkgs/protocols pkgs/server

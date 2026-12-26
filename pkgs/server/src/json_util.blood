@@ -27,8 +27,29 @@ pub fn core_err_resp(e: vaelspire.core.CoreError) -> http.Response {
 }
 
 pub fn auth_err_resp(e: neotales.auth.AuthError) -> http.Response {
-    let w = neotales.auth.web.web_error_from_auth(e)
-    neotales.web.Reply.problem_default(move w).into_response()
+    let status: u16 = match e {
+        .InvalidCredentials | .Expired | .Revoked | .InvalidToken | .UnsupportedAlg | .NotFound | .Locked => 401u16,
+        .Unverified | .MfaRequired | .Forbidden => 403u16,
+        .Conflict => 409u16,
+        .RateLimited => 429u16,
+        .Crypto | .Db => 500u16,
+    }
+    let msg: str = match e {
+        .InvalidCredentials => "invalid credentials",
+        .Locked => "account locked",
+        .Unverified => "email not verified",
+        .Expired => "token or session expired",
+        .Revoked => "token or session revoked",
+        .MfaRequired => "MFA required",
+        .Forbidden => "forbidden",
+        .NotFound => "not found",
+        .Conflict => "resource conflict",
+        .RateLimited => "rate limited",
+        .InvalidToken => "invalid token",
+        .UnsupportedAlg => "unsupported algorithm",
+        .Crypto | .Db => "internal error",
+    }
+    json_err(status, msg)
 }
 
 pub fn xml_resp(status: u16, xml: str) -> http.Response {
