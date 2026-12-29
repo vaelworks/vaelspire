@@ -1,0 +1,131 @@
+namespace vaelspire.protocols
+
+test "ldap rfc4515 filter and rfc4514 dn escaping neutralizes injection" {
+    let f = ldap_build_user_filter("(uid={username})", "admin)(|(uid=*")
+    assert !f.contains(")(|(")
+    assert f.contains("\\29\\28|\\28uid=\\2a")
+
+    let dn = ldap_escape_dn_value("#admin,cn=root+bad=1 ")
+    assert dn.starts_with("\\#")
+    assert dn.contains("\\,")
+    assert dn.contains("\\+")
+    assert dn.contains("\\=")
+    assert dn.ends_with("\\ ")
+}
+
+test "signed saml response verifies and rejects tampering and xsw duplicate assertions" {
+    let key = vaelspire.core.derive_32_bytes("saml-test-key")
+    let unsigned = build_saml_assertion_xml(
+        "https://idp.example.com",
+        "assert-123",
+        "https://sp.example.com",
+        "https://sp.example.com/acs",
+        "alice@example.com",
+        ["admin"],
+    )
+    let signed = sign_saml_response_xml(unsigned.clone(), key.view_of())
+    let (aid, iss, sub) = verify_saml_response_xml(signed.clone(), key.view_of())?
+    assert aid == "_assert-123"
+    assert iss == "https://idp.example.com"
+    assert sub == "alice@example.com"
+
+    // Tampered subject must fail
+    let tampered = signed.replace("alice@example.com", "evil@example.com")
+    assert (try verify_saml_response_xml(tampered, key.view_of())) is .Err(_)
+
+    // Wrong key must fail
+    let wrong_key = vaelspire.core.derive_32_bytes("wrong-saml-key")
+    assert (try verify_saml_response_xml(signed.clone(), wrong_key.view_of())) is .Err(_)
+
+    // XML Signature Wrapping (duplicate Assertion) must fail
+    let xsw = signed.replace("</samlp:Response>", "<saml:Assertion ID=\"_fake\"><saml:Subject><saml:NameID>root@example.com</saml:NameID></saml:Subject></saml:Assertion></samlp:Response>")
+    assert (try verify_saml_response_xml(xsw, key.view_of())) is .Err(_)
+}
+
+test "oidc pkce s256, par one-time consume, auth code replay defense, and refresh token rotation reuse detection" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+    } {
+        let cfg = vaelspire.core.VaelspireConfig.for_testing()
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let now = 1_700_000_000u64
+
+        let (client, _) = create_oidc_client(
+            "t1",
+            "PAR App",
+            false,
+            "[\"https://app.example.com/cb\"]",
+            "[\"openid\",\"profile\",\"email\"]",
+            "[\"authorization_code\",\"refresh_token\"]",
+            true,
+            "",
+            cfg.digest_key.view_of(),
+            now,
+        )?
+
+        let verifier = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier.clone())), .UrlNoPad)
+        assert verify_pkce_s256(verifier.clone(), challenge.clone())
+        assert !verify_pkce_s256("wrong-verifier-012345678901234567890123456789012345", challenge.clone())
+
+        // PAR rejects unregistered redirect_uri and missing PKCE
+        assert (try create_par_request("t1", client.client_id.clone(), "https://evil.com/cb", "openid", "st1", "n1", challenge.clone(), "S256", 90u64, now)) is .Err(_)
+        assert (try create_par_request("t1", client.client_id.clone(), "https://app.example.com/cb", "openid", "st1", "n1", "", "", 90u64, now)) is .Err(_)
+
+        // PAR succeeds and is strictly one-time consume
+        let par = create_par_request("t1", client.client_id.clone(), "https://app.example.com/cb", "openid email", "st1", "n1", challenge.clone(), "S256", 90u64, now)?
+        let consumed = consume_par_request("t1", par.request_uri.clone(), now + 10u64)?
+        assert consumed.state == "st1"
+        assert (try consume_par_request("t1", par.request_uri, now + 11u64)) is .Err(_)
+
+        // Auth code verifies PKCE and is strictly one-time consume
+        let code = issue_auth_code("t1", client.client_id.clone(), "u1", "https://app.example.com/cb", "openid", "n1", challenge, "S256", cfg.digest_key.view_of(), 300u64, now)?
+        assert (try consume_auth_code(code.clone(), client.client_id.clone(), "https://app.example.com/cb", "bad-verifier-0123456789012345678901234567890123", cfg.digest_key.view_of(), now + 5u64)) is .Err(_)
+        let rec = consume_auth_code(code.clone(), client.client_id.clone(), "https://app.example.com/cb", verifier, cfg.digest_key.view_of(), now + 5u64)?
+        assert rec.user_id == "u1"
+        assert (try consume_auth_code(code, client.client_id.clone(), "https://app.example.com/cb", "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", cfg.digest_key.view_of(), now + 6u64)) is .Err(_)
+
+        // Refresh token rotation & reuse attack revokes the entire family
+        let rt1 = issue_refresh_token("", "t1", client.client_id.clone(), "u1", "openid", cfg.digest_key.view_of(), 3600u64, now)?
+        let (rrec1, rt2) = rotate_refresh_token(rt1.clone(), client.client_id.clone(), cfg.digest_key.view_of(), 3600u64, now + 10u64)?
+        assert rrec1.user_id == "u1"
+        // Reusing rt1 fails AND revokes the family (including rt2!)
+        assert (try rotate_refresh_token(rt1, client.client_id.clone(), cfg.digest_key.view_of(), 3600u64, now + 20u64)) is .Err(_)
+        assert (try rotate_refresh_token(rt2, client.client_id, cfg.digest_key.view_of(), 3600u64, now + 30u64)) is .Err(_)
+    }
+}
+
+test "passkeys registration and login ceremonies enforce one-time challenge consumption and sign count increment" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+    } {
+        let cfg = vaelspire.core.VaelspireConfig.for_testing()
+        cfg.enable_passkeys = true
+        vaelspire.core.apply_all_schemas(cfg)?
+        let now = 1_700_000_000u64
+
+        let ch = begin_passkey_ceremony("t1", "u1", "register", "auth.example.com", 300u64, now)?
+        let (uid, _) = consume_passkey_challenge("t1", ch.challenge_id.clone(), "register", now + 5u64)?
+        assert uid == "u1"
+        // Challenge cannot be replayed
+        assert (try consume_passkey_challenge("t1", ch.challenge_id, "register", now + 6u64)) is .Err(_)
+
+        let cred = register_passkey_credential("t1", "u1", "cred-abc-1", "cHVibGljLWtleQ==", "YubiKey 5", now + 10u64)?
+        assert cred.sign_count == 0u64
+        let used1 = lookup_passkey_by_credential_id("t1", "cred-abc-1", now + 20u64)?
+        assert used1.sign_count == 1u64
+        let used2 = lookup_passkey_by_credential_id("t1", "cred-abc-1", now + 30u64)?
+        assert used2.sign_count == 2u64
+
+        let list = list_user_passkeys("t1", "u1")?
+        assert list.len() == 1u64
+        delete_user_passkey("t1", "u1", cred.id)?
+        assert list_user_passkeys("t1", "u1")?.is_empty()
+    }
+}

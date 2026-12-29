@@ -1,0 +1,277 @@
+namespace vaelspire.protocols
+
+// Persisted OIDC Authorization Code + PKCE (S256), RFC 9126 PAR,
+// and Refresh Token Rotation with atomic one-time consume & reuse detection.
+
+@derive(Eq, Show)
+pub struct ParRequest {
+    pub request_uri: str
+    pub tenant_id: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub scope: str
+    pub state: str
+    pub nonce: str
+    pub code_challenge: str
+    pub code_challenge_method: str
+    pub expires_at: u64
+}
+
+@derive(Eq, Show)
+pub struct AuthCodeRecord {
+    pub tenant_id: str
+    pub client_id: str
+    pub user_id: str
+    pub redirect_uri: str
+    pub scope: str
+    pub nonce: str
+    pub code_challenge: str
+    pub code_challenge_method: str
+}
+
+@derive(Eq, Show)
+pub struct RefreshTokenRecord {
+    pub family_id: str
+    pub tenant_id: str
+    pub client_id: str
+    pub user_id: str
+    pub scope: str
+}
+
+pub fn verify_pkce_s256(verifier: str, expected_challenge: str) -> bool {
+    if verifier.len() < 43u64 || verifier.len() > 128u64 {
+        return false
+    }
+    let hash = std.crypto.sha256(std.bytes.of_str(verifier))
+    let computed = std.enc.base64_str(hash, .UrlNoPad)
+    std.crypto.ct_eq(std.bytes.of_str(computed).view_of(), std.bytes.of_str(expected_challenge).view_of())
+}
+
+pub fn get_oidc_client(tenant_id: str, client_id: str) -> StoredOidcClient needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let clients = list_oidc_clients(tenant_id)?
+    for c in clients.view_of() {
+        if c.client_id == client_id {
+            return c.clone()
+        }
+    }
+    fail .NotFound("OIDC client not found")
+}
+
+pub fn client_allows_redirect_uri(client: StoredOidcClient, redirect_uri: str) -> bool {
+    if redirect_uri.trim().is_empty() { return false }
+    client.redirect_uris_json.contains("\"${redirect_uri}\"")
+}
+
+pub fn create_par_request(
+    tenant_id: str,
+    client_id: str,
+    redirect_uri: str,
+    scope: str,
+    state: str,
+    nonce: str,
+    code_challenge: str,
+    code_challenge_method: str,
+    ttl_secs: u64,
+    now: u64,
+) -> ParRequest needs { neotales.db.Db, std.sys.Random } fails { vaelspire.core.CoreError } {
+    let client = get_oidc_client(tenant_id.clone(), client_id.clone())?
+    if !client_allows_redirect_uri(client.clone(), redirect_uri.clone()) {
+        fail .InvalidInput("redirect_uri not registered for client")
+    }
+    if client.require_pkce && (code_challenge.is_empty() || code_challenge_method != "S256") {
+        fail .InvalidInput("PKCE S256 is required for this client")
+    }
+    let uri = "urn:ietf:params:oauth:request_uri:${vaelspire.core.random_hex(24u64)?}"
+    let exp = now + ttl_secs
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_oidc_par")?} (request_uri, tenant_id, client_id, redirect_uri, scope, state, nonce, code_challenge, code_challenge_method, used, expires_at, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, ${vaelspire.core.ph(d, 7u64)}, ${vaelspire.core.ph(d, 8u64)}, ${vaelspire.core.ph(d, 9u64)}, 0, ${vaelspire.core.ph(d, 10u64)}, ${vaelspire.core.ph(d, 11u64)})",
+        [vaelspire.core.vtext(uri.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(client_id.clone()), vaelspire.core.vtext(redirect_uri.clone()), vaelspire.core.vtext(scope.clone()), vaelspire.core.vtext(state.clone()), vaelspire.core.vtext(nonce.clone()), vaelspire.core.vtext(code_challenge.clone()), vaelspire.core.vtext(code_challenge_method.clone()), vaelspire.core.vbig(exp), vaelspire.core.vbig(now)],
+    )?
+    ParRequest {
+        request_uri: uri,
+        tenant_id: tenant_id.clone(),
+        client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        scope: scope.clone(),
+        state: state.clone(),
+        nonce: nonce.clone(),
+        code_challenge: code_challenge.clone(),
+        code_challenge_method: code_challenge_method.clone(),
+        expires_at: exp,
+    }
+}
+
+pub fn consume_par_request(
+    tenant_id: str,
+    request_uri: str,
+    now: u64,
+) -> ParRequest needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT request_uri, tenant_id, client_id, redirect_uri, scope, state, nonce, code_challenge, code_challenge_method, used, expires_at FROM ${vaelspire.core.qi(d, "vs_oidc_par")?} WHERE request_uri = ${vaelspire.core.ph(d, 1u64)} AND tenant_id = ${vaelspire.core.ph(d, 2u64)}",
+        [vaelspire.core.vtext(request_uri.clone()), vaelspire.core.vtext(tenant_id)],
+    )?
+    if rows.is_empty() { fail .NotFound("PAR request_uri not found") }
+    let row = rows[0u64].clone()
+    if vaelspire.core.rb(row.clone(), "used")? { fail .Unauthorized("PAR request_uri already used") }
+    if vaelspire.core.ru(row.clone(), "expires_at")? < now { fail .Unauthorized("PAR request_uri expired") }
+    let updated = vaelspire.core.db_exec_rows(
+        "UPDATE ${vaelspire.core.qi(d, "vs_oidc_par")?} SET used = 1 WHERE request_uri = ${vaelspire.core.ph(d, 1u64)} AND used = 0",
+        [vaelspire.core.vtext(request_uri)],
+    )?
+    if updated == 0u64 { fail .Unauthorized("PAR request_uri already used") }
+    ParRequest {
+        request_uri: vaelspire.core.rt(row.clone(), "request_uri")?,
+        tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+        client_id: vaelspire.core.rt(row.clone(), "client_id")?,
+        redirect_uri: vaelspire.core.rt(row.clone(), "redirect_uri")?,
+        scope: vaelspire.core.rt(row.clone(), "scope")?,
+        state: vaelspire.core.rt(row.clone(), "state")?,
+        nonce: vaelspire.core.rt(row.clone(), "nonce")?,
+        code_challenge: vaelspire.core.rt(row.clone(), "code_challenge")?,
+        code_challenge_method: vaelspire.core.rt(row.clone(), "code_challenge_method")?,
+        expires_at: vaelspire.core.ru(row, "expires_at")?,
+    }
+}
+
+pub fn issue_auth_code(
+    tenant_id: str,
+    client_id: str,
+    user_id: str,
+    redirect_uri: str,
+    scope: str,
+    nonce: str,
+    code_challenge: str,
+    code_challenge_method: str,
+    digest_key: [u8],
+    ttl_secs: u64,
+    now: u64,
+) -> str needs { neotales.db.Db, std.sys.Random } fails { vaelspire.core.CoreError } {
+    let raw_code = vaelspire.core.random_hex(24u64)?
+    let dig = vaelspire.core.keyed_digest_hex(digest_key, "vs.oidc.code", raw_code.clone())
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_oidc_auth_code")?} (code_digest, tenant_id, client_id, user_id, redirect_uri, scope, nonce, code_challenge, code_challenge_method, used, expires_at, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, ${vaelspire.core.ph(d, 7u64)}, ${vaelspire.core.ph(d, 8u64)}, ${vaelspire.core.ph(d, 9u64)}, 0, ${vaelspire.core.ph(d, 10u64)}, ${vaelspire.core.ph(d, 11u64)})",
+        [vaelspire.core.vtext(dig), vaelspire.core.vtext(tenant_id), vaelspire.core.vtext(client_id), vaelspire.core.vtext(user_id), vaelspire.core.vtext(redirect_uri), vaelspire.core.vtext(scope), vaelspire.core.vtext(nonce), vaelspire.core.vtext(code_challenge), vaelspire.core.vtext(code_challenge_method), vaelspire.core.vbig(now + ttl_secs), vaelspire.core.vbig(now)],
+    )?
+    raw_code
+}
+
+pub fn consume_auth_code(
+    raw_code: str,
+    client_id: str,
+    redirect_uri: str,
+    code_verifier: str,
+    digest_key: [u8],
+    now: u64,
+) -> AuthCodeRecord needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let dig = vaelspire.core.keyed_digest_hex(digest_key, "vs.oidc.code", raw_code)
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT tenant_id, client_id, user_id, redirect_uri, scope, nonce, code_challenge, code_challenge_method, used, expires_at FROM ${vaelspire.core.qi(d, "vs_oidc_auth_code")?} WHERE code_digest = ${vaelspire.core.ph(d, 1u64)}",
+        [vaelspire.core.vtext(dig.clone())],
+    )?
+    if rows.is_empty() { fail .Unauthorized("invalid authorization code") }
+    let row = rows[0u64].clone()
+    if vaelspire.core.rb(row.clone(), "used")? { fail .Unauthorized("authorization code already consumed") }
+    if vaelspire.core.ru(row.clone(), "expires_at")? < now { fail .Unauthorized("authorization code expired") }
+    if vaelspire.core.rt(row.clone(), "client_id")? != client_id { fail .Unauthorized("client_id mismatch") }
+    if vaelspire.core.rt(row.clone(), "redirect_uri")? != redirect_uri { fail .Unauthorized("redirect_uri mismatch") }
+    let cc = vaelspire.core.rt(row.clone(), "code_challenge")?
+    let ccm = vaelspire.core.rt(row.clone(), "code_challenge_method")?
+    if !cc.is_empty() {
+        if ccm != "S256" || !verify_pkce_s256(code_verifier, cc.clone()) {
+            fail .Unauthorized("PKCE verification failed")
+        }
+    }
+    let updated = vaelspire.core.db_exec_rows(
+        "UPDATE ${vaelspire.core.qi(d, "vs_oidc_auth_code")?} SET used = 1 WHERE code_digest = ${vaelspire.core.ph(d, 1u64)} AND used = 0",
+        [vaelspire.core.vtext(dig)],
+    )?
+    if updated == 0u64 { fail .Unauthorized("authorization code already consumed") }
+    AuthCodeRecord {
+        tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+        client_id: client_id.clone(),
+        user_id: vaelspire.core.rt(row.clone(), "user_id")?,
+        redirect_uri: redirect_uri.clone(),
+        scope: vaelspire.core.rt(row.clone(), "scope")?,
+        nonce: vaelspire.core.rt(row, "nonce")?,
+        code_challenge: cc,
+        code_challenge_method: ccm,
+    }
+}
+
+pub fn issue_refresh_token(
+    family_id: str,
+    tenant_id: str,
+    client_id: str,
+    user_id: str,
+    scope: str,
+    digest_key: [u8],
+    ttl_secs: u64,
+    now: u64,
+) -> str needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    let fam = if family_id.is_empty() { vaelspire.core.new_id()? } else { family_id }
+    let raw = "vs_rt_${vaelspire.core.random_hex(24u64)?}"
+    let dig = vaelspire.core.keyed_digest_hex(digest_key, "vs.oidc.refresh", raw.clone())
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_oidc_refresh_token")?} (token_digest, family_id, tenant_id, client_id, user_id, scope, used, revoked, expires_at, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, 0, 0, ${vaelspire.core.ph(d, 7u64)}, ${vaelspire.core.ph(d, 8u64)})",
+        [vaelspire.core.vtext(dig), vaelspire.core.vtext(fam), vaelspire.core.vtext(tenant_id), vaelspire.core.vtext(client_id), vaelspire.core.vtext(user_id), vaelspire.core.vtext(scope), vaelspire.core.vbig(now + ttl_secs), vaelspire.core.vbig(now)],
+    )?
+    raw
+}
+
+/// Rotates a refresh token atomically. If the token was already used (reuse attack),
+/// revokes the entire token family and fails with Unauthorized.
+pub fn rotate_refresh_token(
+    raw_token: str,
+    client_id: str,
+    digest_key: [u8],
+    ttl_secs: u64,
+    now: u64,
+) -> (RefreshTokenRecord, str) needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    let dig = vaelspire.core.keyed_digest_hex(digest_key, "vs.oidc.refresh", raw_token)
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT family_id, tenant_id, client_id, user_id, scope, used, revoked, expires_at FROM ${vaelspire.core.qi(d, "vs_oidc_refresh_token")?} WHERE token_digest = ${vaelspire.core.ph(d, 1u64)}",
+        [vaelspire.core.vtext(dig.clone())],
+    )?
+    if rows.is_empty() { fail .Unauthorized("invalid refresh token") }
+    let row = rows[0u64].clone()
+    let fam = vaelspire.core.rt(row.clone(), "family_id")?
+    if vaelspire.core.rb(row.clone(), "revoked")? {
+        fail .Unauthorized("refresh token family revoked")
+    }
+    if vaelspire.core.rb(row.clone(), "used")? {
+        // Reuse detected! Revoke the entire family immediately.
+        vaelspire.core.db_exec(
+            "UPDATE ${vaelspire.core.qi(d, "vs_oidc_refresh_token")?} SET revoked = 1 WHERE family_id = ${vaelspire.core.ph(d, 1u64)}",
+            [vaelspire.core.vtext(fam)],
+        )?
+        fail .Unauthorized("refresh token reuse detected; token family revoked")
+    }
+    if vaelspire.core.ru(row.clone(), "expires_at")? < now {
+        fail .Unauthorized("refresh token expired")
+    }
+    if vaelspire.core.rt(row.clone(), "client_id")? != client_id {
+        fail .Unauthorized("refresh token client mismatch")
+    }
+    let updated = vaelspire.core.db_exec_rows(
+        "UPDATE ${vaelspire.core.qi(d, "vs_oidc_refresh_token")?} SET used = 1 WHERE token_digest = ${vaelspire.core.ph(d, 1u64)} AND used = 0 AND revoked = 0",
+        [vaelspire.core.vtext(dig)],
+    )?
+    if updated == 0u64 {
+        vaelspire.core.db_exec(
+            "UPDATE ${vaelspire.core.qi(d, "vs_oidc_refresh_token")?} SET revoked = 1 WHERE family_id = ${vaelspire.core.ph(d, 1u64)}",
+            [vaelspire.core.vtext(fam)],
+        )?
+        fail .Unauthorized("refresh token reuse detected; token family revoked")
+    }
+    let tid = vaelspire.core.rt(row.clone(), "tenant_id")?
+    let uid = vaelspire.core.rt(row.clone(), "user_id")?
+    let scope = vaelspire.core.rt(row, "scope")?
+    let next_raw = issue_refresh_token(fam.clone(), tid.clone(), client_id.clone(), uid.clone(), scope.clone(), digest_key, ttl_secs, now)?
+    (RefreshTokenRecord { family_id: fam, tenant_id: tid, client_id: client_id.clone(), user_id: uid, scope }, next_raw)
+}

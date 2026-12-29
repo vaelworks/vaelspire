@@ -205,7 +205,7 @@ pub fn create_org_idp(
     now: u64,
 ) -> OrgIdp needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
     let proto = ascii_lower(protocol.trim())
-    if proto != "oidc" && proto != "azure_ad" && proto != "saml" && proto != "ldap" && proto != "wsfed" && proto != "jwt" {
+    if proto != "oidc" && proto != "azure_ad" && proto != "entra" && proto != "saml" && proto != "ldap" && proto != "wsfed" && proto != "jwt" && proto != "oauth2" && proto != "github" && proto != "x" && proto != "google" {
         fail .InvalidInput("unsupported IdP protocol: ${protocol}")
     }
     let id = new_id()?
@@ -231,6 +231,161 @@ pub fn create_org_idp(
         created_at: now,
         updated_at: now,
     }
+}
+
+pub fn get_org_idp(tenant_id: str, idp_id: str) -> OrgIdp needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, name, protocol, issuer_url, client_id, client_secret, scopes, domains_json, claim_mapping_json, extra_config_json, enabled, auto_provision, created_at, updated_at FROM ${qi(d, "vs_org_idp")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}",
+        [vtext(tenant_id), vtext(idp_id)],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("upstream IdP not found")
+    }
+    let row = rows[0u64].clone()
+    OrgIdp {
+        id: rt(row.clone(), "id")?,
+        tenant_id: rt(row.clone(), "tenant_id")?,
+        name: rt(row.clone(), "name")?,
+        protocol: rt(row.clone(), "protocol")?,
+        issuer_url: rt(row.clone(), "issuer_url")?,
+        client_id: rt(row.clone(), "client_id")?,
+        client_secret: rt(row.clone(), "client_secret")?,
+        scopes: rt(row.clone(), "scopes")?,
+        domains_json: rt(row.clone(), "domains_json")?,
+        claim_mapping_json: rt(row.clone(), "claim_mapping_json")?,
+        extra_config_json: rt(row.clone(), "extra_config_json")?,
+        enabled: rb(row.clone(), "enabled")?,
+        auto_provision: rb(row.clone(), "auto_provision")?,
+        created_at: ru(row.clone(), "created_at")?,
+        updated_at: ru(row, "updated_at")?,
+    }
+}
+
+pub fn update_org_idp(
+    tenant_id: str,
+    idp_id: str,
+    name: Option<str>,
+    issuer_url: Option<str>,
+    client_id: Option<str>,
+    client_secret: Option<str>,
+    scopes: Option<str>,
+    domains_json: Option<str>,
+    claim_mapping_json: Option<str>,
+    extra_config_json: Option<str>,
+    enabled: Option<bool>,
+    auto_provision: Option<bool>,
+    now: u64,
+) -> OrgIdp needs { neotales.db.Db } fails { CoreError } {
+    let cur = get_org_idp(tenant_id.clone(), idp_id.clone())?
+    let n_name = match name { .Some(v) => v.clone(), .None => cur.name.clone() }
+    let n_iss = match issuer_url { .Some(v) => v.clone(), .None => cur.issuer_url.clone() }
+    let n_cid = match client_id { .Some(v) => v.clone(), .None => cur.client_id.clone() }
+    let n_sec = match client_secret { .Some(v) => v.clone(), .None => cur.client_secret.clone() }
+    let n_scopes = match scopes { .Some(v) => v.clone(), .None => cur.scopes.clone() }
+    let n_doms = match domains_json { .Some(v) => v.clone(), .None => cur.domains_json.clone() }
+    let n_cm = match claim_mapping_json { .Some(v) => v.clone(), .None => cur.claim_mapping_json.clone() }
+    let n_extra = match extra_config_json { .Some(v) => v.clone(), .None => cur.extra_config_json.clone() }
+    let n_en = enabled ?? cur.enabled
+    let n_ap = auto_provision ?? cur.auto_provision
+    let d = dialect()
+    db_exec(
+        "UPDATE ${qi(d, "vs_org_idp")?} SET name = ${ph(d, 1u64)}, issuer_url = ${ph(d, 2u64)}, client_id = ${ph(d, 3u64)}, client_secret = ${ph(d, 4u64)}, scopes = ${ph(d, 5u64)}, domains_json = ${ph(d, 6u64)}, claim_mapping_json = ${ph(d, 7u64)}, extra_config_json = ${ph(d, 8u64)}, enabled = ${ph(d, 9u64)}, auto_provision = ${ph(d, 10u64)}, updated_at = ${ph(d, 11u64)} WHERE tenant_id = ${ph(d, 12u64)} AND id = ${ph(d, 13u64)}",
+        [vtext(n_name.clone()), vtext(n_iss.clone()), vtext(n_cid.clone()), vtext(n_sec.clone()), vtext(n_scopes.clone()), vtext(n_doms.clone()), vtext(n_cm.clone()), vtext(n_extra.clone()), vbool(n_en), vbool(n_ap), vbig(now), vtext(tenant_id.clone()), vtext(idp_id.clone())],
+    )?
+    OrgIdp {
+        id: cur.id,
+        tenant_id: cur.tenant_id,
+        name: n_name,
+        protocol: cur.protocol,
+        issuer_url: n_iss,
+        client_id: n_cid,
+        client_secret: n_sec,
+        scopes: n_scopes,
+        domains_json: n_doms,
+        claim_mapping_json: n_cm,
+        extra_config_json: n_extra,
+        enabled: n_en,
+        auto_provision: n_ap,
+        created_at: cur.created_at,
+        updated_at: now,
+    }
+}
+
+pub fn create_sso_state(
+    tenant_id: str,
+    idp_id: str,
+    return_to: str,
+    digest_key: [u8],
+    ttl_secs: u64,
+    now: u64,
+) -> (str, str) needs { neotales.db.Db, std.sys.Random } fails { CoreError } {
+    let raw_state = random_hex(24u64)?
+    let nonce = random_hex(16u64)?
+    let verifier = random_hex(32u64)?
+    let dig = keyed_digest_hex(digest_key, "vs.sso.state", raw_state.clone())
+    let d = dialect()
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_sso_state")?} (state_digest, tenant_id, idp_id, nonce, pkce_verifier, return_to, used, expires_at, created_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)}, 0, ${ph(d, 7u64)}, ${ph(d, 8u64)})",
+        [vtext(dig), vtext(tenant_id), vtext(idp_id), vtext(nonce.clone()), vtext(verifier), vtext(return_to), vbig(now + ttl_secs), vbig(now)],
+    )?
+    (raw_state, nonce)
+}
+
+pub fn consume_sso_state(
+    tenant_id: str,
+    idp_id: str,
+    raw_state: str,
+    digest_key: [u8],
+    now: u64,
+) -> str needs { neotales.db.Db } fails { CoreError } {
+    let dig = keyed_digest_hex(digest_key, "vs.sso.state", raw_state)
+    let d = dialect()
+    let rows = db_query(
+        "SELECT return_to, used, expires_at FROM ${qi(d, "vs_sso_state")?} WHERE state_digest = ${ph(d, 1u64)} AND tenant_id = ${ph(d, 2u64)} AND idp_id = ${ph(d, 3u64)}",
+        [vtext(dig.clone()), vtext(tenant_id.clone()), vtext(idp_id.clone())],
+    )?
+    if rows.is_empty() {
+        fail .Unauthorized("invalid SSO state")
+    }
+    let row = rows[0u64].clone()
+    if rb(row.clone(), "used")? {
+        fail .Unauthorized("SSO state already consumed")
+    }
+    if ru(row.clone(), "expires_at")? < now {
+        fail .Unauthorized("SSO state expired")
+    }
+    let updated = db_exec_rows(
+        "UPDATE ${qi(d, "vs_sso_state")?} SET used = 1 WHERE state_digest = ${ph(d, 1u64)} AND used = 0",
+        [vtext(dig)],
+    )?
+    if updated == 0u64 {
+        fail .Unauthorized("SSO state already consumed")
+    }
+    rt(row, "return_to")?
+}
+
+pub fn check_and_record_replay(
+    tenant_id: str,
+    assertion_id: str,
+    expires_at: u64,
+    now: u64,
+) -> () needs { neotales.db.Db } fails { CoreError } {
+    if assertion_id.trim().is_empty() {
+        fail .InvalidInput("assertion id is required for replay defense")
+    }
+    let d = dialect()
+    let existing = db_query(
+        "SELECT assertion_id FROM ${qi(d, "vs_federation_replay")?} WHERE assertion_id = ${ph(d, 1u64)}",
+        [vtext(assertion_id.clone())],
+    )?
+    if !existing.is_empty() {
+        fail .Conflict("assertion replay detected")
+    }
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_federation_replay")?} (assertion_id, tenant_id, expires_at, seen_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)})",
+        [vtext(assertion_id), vtext(tenant_id), vbig(expires_at), vbig(now)],
+    )?
 }
 
 pub fn delete_org_idp(tenant_id: str, idp_id: str) -> () needs { neotales.db.Db } fails { CoreError } {

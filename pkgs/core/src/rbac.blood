@@ -116,6 +116,16 @@ pub fn create_role(
 
 pub fn delete_role(tenant_id: str, role_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
     let d = dialect()
+    let check = db_query(
+        "SELECT managed_by_app FROM ${qi(d, "vs_app_role")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(role_id.clone())],
+    )?
+    if check.is_empty() {
+        fail .NotFound("role not found")
+    }
+    if rb(check[0u64].clone(), "managed_by_app")? {
+        fail .Conflict("role is managed by declarative app RBAC sync")
+    }
     db_exec("DELETE FROM ${qi(d, "vs_app_role_permission")?} WHERE role_id = ${ph(d, 1u64)}", [vtext(role_id.clone())])?
     db_exec("DELETE FROM ${qi(d, "vs_user_role")?} WHERE tenant_id = ${ph(d, 1u64)} AND role_id = ${ph(d, 2u64)}", [vtext(tenant_id.clone()), vtext(role_id.clone())])?
     db_exec("DELETE FROM ${qi(d, "vs_group_role")?} WHERE role_id = ${ph(d, 1u64)}", [vtext(role_id.clone())])?
@@ -188,11 +198,47 @@ pub fn create_permission(
 
 pub fn delete_permission(tenant_id: str, perm_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
     let d = dialect()
+    let check = db_query(
+        "SELECT managed_by_app FROM ${qi(d, "vs_app_permission")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(perm_id.clone())],
+    )?
+    if check.is_empty() {
+        fail .NotFound("permission not found")
+    }
+    if rb(check[0u64].clone(), "managed_by_app")? {
+        fail .Conflict("permission is managed by declarative app RBAC sync")
+    }
     db_exec("DELETE FROM ${qi(d, "vs_app_role_permission")?} WHERE permission_id = ${ph(d, 1u64)}", [vtext(perm_id.clone())])?
     let n = db_exec_rows("DELETE FROM ${qi(d, "vs_app_permission")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}", [vtext(tenant_id.clone()), vtext(perm_id.clone())])?
     if n == 0u64 {
         fail .NotFound("permission not found")
     }
+}
+
+pub fn list_role_permissions(role_id: str) -> Vec<str> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT permission_id FROM ${qi(d, "vs_app_role_permission")?} WHERE role_id = ${ph(d, 1u64)}",
+        [vtext(role_id)],
+    )?
+    let out: Vec<str> = []
+    for row in rows.view_of() {
+        out.push(rt(row.clone(), "permission_id")?)
+    }
+    out
+}
+
+pub fn list_group_roles(group_id: str) -> Vec<str> needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT role_id FROM ${qi(d, "vs_group_role")?} WHERE group_id = ${ph(d, 1u64)}",
+        [vtext(group_id)],
+    )?
+    let out: Vec<str> = []
+    for row in rows.view_of() {
+        out.push(rt(row.clone(), "role_id")?)
+    }
+    out
 }
 
 pub fn grant_permission_to_role(role_id: str, perm_id: str) -> () needs { neotales.db.Db } fails { CoreError } {

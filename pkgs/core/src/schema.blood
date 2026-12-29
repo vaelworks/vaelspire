@@ -96,6 +96,23 @@ pub fn oidc_schema_sql(d: neotales.db.Dialect) -> str {
         tc(d, "grant_types_json"), bc(d, "require_pkce"), tc(d, "backchannel_logout_uri"),
         bc(d, "created_at"),
     ], ["client_id"]))
+    s.push(ct(d, "vs_oidc_par", [
+        tc(d, "request_uri"), tc(d, "tenant_id"), tc(d, "client_id"),
+        tc(d, "redirect_uri"), tc(d, "scope"), tc(d, "state"), tc(d, "nonce"),
+        tc(d, "code_challenge"), tc(d, "code_challenge_method"),
+        bc(d, "used"), bc(d, "expires_at"), bc(d, "created_at"),
+    ], ["request_uri"]))
+    s.push(ct(d, "vs_oidc_auth_code", [
+        tc(d, "code_digest"), tc(d, "tenant_id"), tc(d, "client_id"), tc(d, "user_id"),
+        tc(d, "redirect_uri"), tc(d, "scope"), tc(d, "nonce"),
+        tc(d, "code_challenge"), tc(d, "code_challenge_method"),
+        bc(d, "used"), bc(d, "expires_at"), bc(d, "created_at"),
+    ], ["code_digest"]))
+    s.push(ct(d, "vs_oidc_refresh_token", [
+        tc(d, "token_digest"), tc(d, "family_id"), tc(d, "tenant_id"), tc(d, "client_id"),
+        tc(d, "user_id"), tc(d, "scope"), bc(d, "used"), bc(d, "revoked"),
+        bc(d, "expires_at"), bc(d, "created_at"),
+    ], ["token_digest"]))
     join_s(s, ";\n")
 }
 
@@ -163,6 +180,14 @@ pub fn org_schema_sql(d: neotales.db.Dialect) -> str {
         tc(d, "id"), tc(d, "tenant_id"), tc(d, "name"), tc(d, "token_digest"),
         bc(d, "revoked"), bc(d, "created_at"), uq(d, ["token_digest"]),
     ], ["id"]))
+    s.push(ct(d, "vs_sso_state", [
+        tc(d, "state_digest"), tc(d, "tenant_id"), tc(d, "idp_id"),
+        tc(d, "nonce"), tc(d, "pkce_verifier"), tc(d, "return_to"),
+        bc(d, "used"), bc(d, "expires_at"), bc(d, "created_at"),
+    ], ["state_digest"]))
+    s.push(ct(d, "vs_federation_replay", [
+        tc(d, "assertion_id"), tc(d, "tenant_id"), bc(d, "expires_at"), bc(d, "seen_at"),
+    ], ["assertion_id"]))
     join_s(s, ";\n")
 }
 
@@ -281,6 +306,25 @@ pub fn profiles_schema_sql(d: neotales.db.Dialect) -> str {
         tc(d, "tenant_id"), tc(d, "app_id"), tc(d, "mime"), tc(d, "data_b64"),
         bc(d, "updated_at"),
     ], ["tenant_id", "app_id"]))
+    s.push(ct(d, "vs_rate_limit", [
+        tc(d, "bucket_key"), bc(d, "window_start"), bc(d, "hits"),
+    ], ["bucket_key"]))
+    join_s(s, ";\n")
+}
+
+pub fn passkeys_schema_sql(d: neotales.db.Dialect) -> str {
+    let s: Vec<str> = []
+    s.push(ct(d, "vs_passkey_credential", [
+        tc(d, "id"), tc(d, "tenant_id"), tc(d, "user_id"), tc(d, "credential_id"),
+        tc(d, "public_key_b64"), tc(d, "name"), bc(d, "sign_count"),
+        bc(d, "created_at"), bc(d, "last_used_at"),
+        uq(d, ["tenant_id", "credential_id"]),
+    ], ["id"]))
+    s.push(ct(d, "vs_passkey_challenge", [
+        tc(d, "challenge_id"), tc(d, "tenant_id"), tc(d, "user_id"),
+        tc(d, "ceremony"), tc(d, "challenge_b64"), bc(d, "used"),
+        bc(d, "expires_at"), bc(d, "created_at"),
+    ], ["challenge_id"]))
     join_s(s, ";\n")
 }
 
@@ -322,6 +366,9 @@ pub fn vaelspire_migration_modules(cfg: VaelspireConfig) -> Vec<neotales.db.Migr
     }
     if cfg.enable_bots {
         mods.push(build_mod("vaelspire_bots", bots_schema_sql))
+    }
+    if cfg.enable_passkeys {
+        mods.push(build_mod("vaelspire_passkeys", passkeys_schema_sql))
     }
     mods
 }

@@ -349,6 +349,268 @@ pub fn save_profile_policy(p: TenantProfilePolicy, now: u64) -> TenantProfilePol
     }
 }
 
+pub fn forensic_email_hash(digest_key: [u8], email: str) -> str {
+    keyed_digest_hex(digest_key, "vs.forensic.email", ascii_upper(email.trim()))
+}
+
+pub fn normalize_e164_phone(raw: str) -> str fails { CoreError } {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("+") {
+        fail .InvalidInput("E.164 phone number must start with '+'")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('+')
+    let digits: u64 = 0u64
+    let i: u64 = 1u64
+    while i < trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch >= '0' && ch <= '9' {
+            out.push_byte(ch)
+            digits = digits + 1u64
+        } else if ch == ' ' || ch == '-' || ch == '(' || ch == ')' {
+            // strip formatting separators
+        } else {
+            fail .InvalidInput("invalid character in E.164 phone number")
+        }
+        i = i + 1u64
+    }
+    if digits < 7u64 || digits > 15u64 {
+        fail .InvalidInput("E.164 phone number must have 7 to 15 digits")
+    }
+    let s = try { out.to_str()? } catch { _ => fail .InvalidInput("invalid phone") }
+    if s.len() > 1u64 && s.byte(1u64) == '0' {
+        fail .InvalidInput("E.164 country code cannot start with 0")
+    }
+    s
+}
+
+pub fn set_user_avatar(tenant_id: str, user_id: str, mime: str, data_b64: str, now: u64) -> () needs { neotales.db.Db } fails { CoreError } {
+    let p = get_user_profile(tenant_id.clone(), user_id.clone())?
+    let updated = UserProfile {
+        user_id: p.user_id,
+        tenant_id: p.tenant_id,
+        display_name: p.display_name,
+        given_name: p.given_name,
+        family_name: p.family_name,
+        locale: p.locale,
+        timezone: p.timezone,
+        avatar_mime: mime.clone(),
+        avatar_b64: data_b64.clone(),
+        deleted_at: p.deleted_at,
+        updated_at: now,
+    }
+    let _ = save_user_profile(updated, now)?
+}
+
+pub fn delete_user_avatar(tenant_id: str, user_id: str, now: u64) -> () needs { neotales.db.Db } fails { CoreError } {
+    set_user_avatar(tenant_id, user_id, "", "", now)?
+}
+
+pub fn get_user_avatar(tenant_id: str, user_id: str) -> (str, str) needs { neotales.db.Db } fails { CoreError } {
+    let p = get_user_profile(tenant_id, user_id)?
+    if p.avatar_mime.is_empty() || p.avatar_b64.is_empty() {
+        fail .NotFound("avatar not found")
+    }
+    (p.avatar_mime, p.avatar_b64)
+}
+
+pub fn set_app_icon(tenant_id: str, app_id: str, mime: str, data_b64: str, now: u64) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    db_exec(
+        "DELETE FROM ${qi(d, "vs_app_icon")?} WHERE tenant_id = ${ph(d, 1u64)} AND app_id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(app_id.clone())],
+    )?
+    db_exec(
+        "INSERT INTO ${qi(d, "vs_app_icon")?} (tenant_id, app_id, mime, data_b64, updated_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)})",
+        [vtext(tenant_id), vtext(app_id), vtext(mime), vtext(data_b64), vbig(now)],
+    )?
+}
+
+pub fn delete_app_icon(tenant_id: str, app_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let n = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_app_icon")?} WHERE tenant_id = ${ph(d, 1u64)} AND app_id = ${ph(d, 2u64)}",
+        [vtext(tenant_id), vtext(app_id)],
+    )?
+    if n == 0u64 {
+        fail .NotFound("app icon not found")
+    }
+}
+
+pub fn get_app_icon(tenant_id: str, app_id: str) -> (str, str) needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT mime, data_b64 FROM ${qi(d, "vs_app_icon")?} WHERE tenant_id = ${ph(d, 1u64)} AND app_id = ${ph(d, 2u64)}",
+        [vtext(tenant_id), vtext(app_id)],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("app icon not found")
+    }
+    (rt(rows[0u64].clone(), "mime")?, rt(rows[0u64].clone(), "data_b64")?)
+}
+
+pub fn request_email_verification(tenant_id: str, user_id: str, email_id: str, digest_key: [u8]) -> str needs { neotales.db.Db, std.sys.Random } fails { CoreError } {
+    let raw_token = random_hex(24u64)?
+    let tok_digest = keyed_digest_hex(digest_key, "vs.email.verify", raw_token.clone())
+    let d = dialect()
+    let n = db_exec_rows(
+        "UPDATE ${qi(d, "vs_user_email")?} SET verify_token_digest = ${ph(d, 1u64)} WHERE tenant_id = ${ph(d, 2u64)} AND user_id = ${ph(d, 3u64)} AND id = ${ph(d, 4u64)}",
+        [vtext(tok_digest), vtext(tenant_id), vtext(user_id), vtext(email_id)],
+    )?
+    if n == 0u64 {
+        fail .NotFound("email not found")
+    }
+    raw_token
+}
+
+pub fn set_primary_user_email(tenant_id: str, user_id: str, email_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT verified FROM ${qi(d, "vs_user_email")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} AND id = ${ph(d, 3u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(email_id.clone())],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("email not found")
+    }
+    if !rb(rows[0u64].clone(), "verified")? {
+        fail .InvalidInput("email must be verified before becoming primary")
+    }
+    db_exec(
+        "UPDATE ${qi(d, "vs_user_email")?} SET is_primary = 0 WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    db_exec(
+        "UPDATE ${qi(d, "vs_user_email")?} SET is_primary = 1 WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} AND id = ${ph(d, 3u64)}",
+        [vtext(tenant_id), vtext(user_id), vtext(email_id)],
+    )?
+}
+
+pub fn delete_user_email(tenant_id: str, user_id: str, email_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let n = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_user_email")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} AND id = ${ph(d, 3u64)}",
+        [vtext(tenant_id), vtext(user_id), vtext(email_id)],
+    )?
+    if n == 0u64 {
+        fail .NotFound("email not found")
+    }
+}
+
+pub fn update_user_phone(tenant_id: str, user_id: str, phone_id: str, phone: str, label: str) -> UserPhone needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, user_id, phone, label, verified, is_primary, created_at FROM ${qi(d, "vs_user_phone")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} AND id = ${ph(d, 3u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(phone_id.clone())],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("phone not found")
+    }
+    let row = rows[0u64].clone()
+    let new_phone = if phone.trim().is_empty() { rt(row.clone(), "phone")? } else { phone.trim() }
+    let new_label = if label.is_empty() { rt(row.clone(), "label")? } else { label }
+    db_exec(
+        "UPDATE ${qi(d, "vs_user_phone")?} SET phone = ${ph(d, 1u64)}, label = ${ph(d, 2u64)} WHERE tenant_id = ${ph(d, 3u64)} AND user_id = ${ph(d, 4u64)} AND id = ${ph(d, 5u64)}",
+        [vtext(new_phone.clone()), vtext(new_label.clone()), vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(phone_id.clone())],
+    )?
+    UserPhone {
+        id: phone_id.clone(),
+        tenant_id: tenant_id.clone(),
+        user_id: user_id.clone(),
+        phone: new_phone,
+        label: new_label,
+        verified: rb(row.clone(), "verified")?,
+        is_primary: rb(row.clone(), "is_primary")?,
+        created_at: ru(row, "created_at")?,
+    }
+}
+
+pub fn delete_user_phone(tenant_id: str, user_id: str, phone_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let n = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_user_phone")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} AND id = ${ph(d, 3u64)}",
+        [vtext(tenant_id), vtext(user_id), vtext(phone_id)],
+    )?
+    if n == 0u64 {
+        fail .NotFound("phone not found")
+    }
+}
+
+pub fn update_user_address(
+    tenant_id: str,
+    user_id: str,
+    addr_id: str,
+    label: str,
+    street: str,
+    city: str,
+    state_region: str,
+    postal_code: str,
+    country: str,
+) -> UserAddress needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id, tenant_id, user_id, label, street, city, region, postal_code, country, is_primary, created_at FROM ${qi(d, "vs_user_address")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} AND id = ${ph(d, 3u64)}",
+        [vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(addr_id.clone())],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("address not found")
+    }
+    let row = rows[0u64].clone()
+    let n_label = if label.is_empty() { rt(row.clone(), "label")? } else { label }
+    let n_street = if street.is_empty() { rt(row.clone(), "street")? } else { street }
+    let n_city = if city.is_empty() { rt(row.clone(), "city")? } else { city }
+    let n_region = if state_region.is_empty() { rt(row.clone(), "region")? } else { state_region }
+    let n_postal = if postal_code.is_empty() { rt(row.clone(), "postal_code")? } else { postal_code }
+    let n_country = if country.is_empty() { rt(row.clone(), "country")? } else { country }
+    db_exec(
+        "UPDATE ${qi(d, "vs_user_address")?} SET label = ${ph(d, 1u64)}, street = ${ph(d, 2u64)}, city = ${ph(d, 3u64)}, region = ${ph(d, 4u64)}, postal_code = ${ph(d, 5u64)}, country = ${ph(d, 6u64)} WHERE tenant_id = ${ph(d, 7u64)} AND user_id = ${ph(d, 8u64)} AND id = ${ph(d, 9u64)}",
+        [vtext(n_label.clone()), vtext(n_street.clone()), vtext(n_city.clone()), vtext(n_region.clone()), vtext(n_postal.clone()), vtext(n_country.clone()), vtext(tenant_id.clone()), vtext(user_id.clone()), vtext(addr_id.clone())],
+    )?
+    UserAddress {
+        id: addr_id.clone(),
+        tenant_id: tenant_id.clone(),
+        user_id: user_id.clone(),
+        label: n_label,
+        street: n_street,
+        city: n_city,
+        state_region: n_region,
+        postal_code: n_postal,
+        country: n_country,
+        is_primary: rb(row.clone(), "is_primary")?,
+        created_at: ru(row, "created_at")?,
+    }
+}
+
+pub fn delete_user_address(tenant_id: str, user_id: str, addr_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let n = db_exec_rows(
+        "DELETE FROM ${qi(d, "vs_user_address")?} WHERE tenant_id = ${ph(d, 1u64)} AND user_id = ${ph(d, 2u64)} AND id = ${ph(d, 3u64)}",
+        [vtext(tenant_id), vtext(user_id), vtext(addr_id)],
+    )?
+    if n == 0u64 {
+        fail .NotFound("address not found")
+    }
+}
+
+pub fn inactivity_sweep(tenant_id: str, now: u64) -> u64 needs { neotales.db.Db } fails { CoreError } {
+    let policy = get_profile_policy(tenant_id.clone())?
+    if policy.inactivity_days == 0u64 {
+        return 0u64
+    }
+    let cutoff = if now > policy.inactivity_days * 86400u64 { now - policy.inactivity_days * 86400u64 } else { 0u64 }
+    let d = dialect()
+    let rows = db_query(
+        "SELECT id FROM ${qi(d, "auth_user")?} WHERE tenant_id = ${ph(d, 1u64)} AND disabled = 0 AND last_login_at > 0 AND last_login_at < ${ph(d, 2u64)}",
+        [vtext(tenant_id.clone()), vbig(cutoff)],
+    )?
+    let swept: u64 = 0u64
+    for row in rows.view_of() {
+        let uid = rt(row.clone(), "id")?
+        soft_delete_user(tenant_id.clone(), uid, now)?
+        swept = swept + 1u64
+    }
+    swept
+}
+
 pub fn record_forensic_hash(
     tenant_id: str,
     user_id: str,
@@ -358,7 +620,7 @@ pub fn record_forensic_hash(
     now: u64,
 ) -> ForensicRecord needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { CoreError } {
     let id = new_id()?
-    let hash = keyed_digest_hex(digest_key, "vs.forensic.email", ascii_lower(email.trim()))
+    let hash = forensic_email_hash(digest_key, email)
     let d = dialect()
     db_exec(
         "INSERT INTO ${qi(d, "vs_forensic_identity_hash")?} (id, tenant_id, user_id, email_hash, reason, recorded_at) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, ${ph(d, 3u64)}, ${ph(d, 4u64)}, ${ph(d, 5u64)}, ${ph(d, 6u64)})",
@@ -368,7 +630,7 @@ pub fn record_forensic_hash(
 }
 
 pub fn forensic_lookup_email(tenant_id: str, email: str, digest_key: [u8]) -> Vec<ForensicRecord> needs { neotales.db.Db } fails { CoreError } {
-    let hash = keyed_digest_hex(digest_key, "vs.forensic.email", ascii_lower(email.trim()))
+    let hash = forensic_email_hash(digest_key, email)
     let d = dialect()
     let rows = db_query(
         "SELECT id, tenant_id, user_id, email_hash, reason, recorded_at FROM ${qi(d, "vs_forensic_identity_hash")?} WHERE tenant_id = ${ph(d, 1u64)} AND email_hash = ${ph(d, 2u64)} ORDER BY recorded_at DESC",

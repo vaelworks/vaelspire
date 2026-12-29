@@ -39,6 +39,14 @@ pub fn eval_claim_op(op: str, actual: str, expected: str) -> bool {
     false
 }
 
+pub fn validate_claim_rules(rules: Vec<ClaimRule>) -> () fails { CoreError } {
+    for rule in rules.view_of() {
+        if ascii_lower(rule.target_role.trim()) == "super_admin" {
+            fail .Forbidden("claim mapping cannot escalate to super_admin")
+        }
+    }
+}
+
 pub fn evaluate_claim_mapping(claims: Map<str, Vec<str>>, rules: Vec<ClaimRule>) -> ClaimMappingResult {
     let roles: Vec<str> = []
     let groups: Vec<str> = []

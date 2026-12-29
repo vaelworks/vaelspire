@@ -64,6 +64,10 @@ priv fn apply_global_flags(mut cfg: vaelspire.core.VaelspireConfig, args: Vec<st
         if vaelspire.core.UiMode.parse(v) is .Some(m) { cfg.routes.ui_mode = m }
     }
     if has_flag(args.clone(), "--insecure-http") { cfg.cookie_secure = false }
+    if has_flag(args.clone(), "--enable-passkeys") { cfg.enable_passkeys = true }
+    if has_flag(args.clone(), "--require-dpop-nonce") { cfg.require_dpop_nonce = true }
+    if flag_value(args.clone(), "--cookie-domain") is .Some(v) && !v.trim().is_empty() { cfg.cookie_domain = .Some(v.trim()) }
+    if flag_value(args.clone(), "--forward-auth-login-url") is .Some(v) && !v.trim().is_empty() { cfg.forward_auth_login_url = .Some(v.trim()) }
     if has_flag(args.clone(), "--disable-roles") { cfg.enable_roles = false }
     if has_flag(args.clone(), "--disable-oidc") { cfg.enable_oidc = false }
     if has_flag(args.clone(), "--disable-saml") { cfg.enable_saml = false }
@@ -82,14 +86,16 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_line("COMMANDS:")
     write_line("  serve         Start the HTTP identity server")
     write_line("  migrate       Apply pending database migrations and exit")
+    write_line("  status        Print database health and tenant counts [--json]")
     write_line("  keygen        Generate fresh cryptographic secrets")
     write_line("  routes        Print effective mounted routes [--json]")
     write_line("  config dump   Dump effective configuration with secrets redacted")
-    write_line("  admin         Administrative provisioning (bootstrap, email-rules, bot-policy)")
-    write_line("  user          User lifecycle & GDPR (list, create, disable, export, gdpr-erase)")
-    write_line("  org           Organization policy, domains, and upstream IdPs")
+    write_line("  admin         Administrative provisioning (bootstrap, email-rule-list, email-rule-add, bot-policy)")
+    write_line("  user          User lifecycle & GDPR (list, erase, suspend-bots, inactivity-sweep)")
+    write_line("  org           Organization policy, domains, IdPs, and SCIM tokens")
     write_line("  rbac          Roles, permissions, groups, and effective access")
-    write_line("  proxy         Protected sites & outpost apps")
+    write_line("  proxy         Protected sites & outpost apps (list, create, delete)")
+    write_line("  audit         Audit summary")
     write_line("  cleanup       Prune expired DCR clients, device codes, grants, and revocations")
     write_line("  version       Print version information")
 }
@@ -281,6 +287,14 @@ pub fn main() -> u8 {
                     if cmd == "migrate" {
                         write_line("migrations applied (tenant=${tid})")
                         0u8
+                    } else if cmd == "status" {
+                        let dash = vaelspire.core.get_admin_dashboard(tid.clone(), now)?
+                        if has_flag(args.clone(), "--json") {
+                            write_line("{\"ok\":true,\"tenant_id\":\"${dash.tenant_id}\",\"users\":${dash.users_total},\"active_sessions\":${dash.active_sessions_total},\"oidc_clients\":${dash.oidc_clients_total},\"roles\":${dash.roles_total},\"groups\":${dash.groups_total},\"proxy_apps\":${dash.proxy_apps_total},\"org_idps\":${dash.org_idps_total}}")
+                        } else {
+                            write_line("status=ok tenant=${dash.tenant_id} users=${dash.users_total} sessions=${dash.active_sessions_total} clients=${dash.oidc_clients_total} roles=${dash.roles_total} groups=${dash.groups_total} proxy_apps=${dash.proxy_apps_total}")
+                        }
+                        0u8
                     } else if cmd == "cleanup" {
                         let sum = vaelspire.core.cleanup_expired_artifacts(now)?
                         if has_flag(args.clone(), "--json") {
@@ -306,11 +320,47 @@ pub fn main() -> u8 {
                             write_line("bootstrapped admin user id=${u.id}")
                             0u8
                         }
+                    } else if cmd == "admin" && sub == "email-rule-list" {
+                        let rules = vaelspire.core.list_email_rules(tid)?
+                        for r in rules.view_of() {
+                            write_line("${r.id}\t${r.kind}\t${r.pattern}\t${r.reason}")
+                        }
+                        0u8
+                    } else if cmd == "admin" && sub == "email-rule-add" {
+                        let kind = flag_value(args.clone(), "--kind") ?? "block_domain"
+                        let pattern = flag_value(args.clone(), "--pattern") ?? ""
+                        let reason = flag_value(args.clone(), "--reason") ?? "cli"
+                        let r = vaelspire.core.create_email_rule(tid, kind, pattern, reason, now)?
+                        write_line("created email rule id=${r.id} pattern=${r.pattern}")
+                        0u8
+                    } else if cmd == "admin" && sub == "bot-policy" {
+                        let pol = vaelspire.core.load_bot_policy(tid)?
+                        write_line("block_disposable=${pol.block_disposable_emails} require_human=${pol.require_human_for_signup} max_ttl=${pol.bot_max_token_ttl_secs}")
+                        0u8
                     } else if cmd == "user" && sub == "list" {
                         let users = vaelspire.core.list_tenant_users(tid, 50u64, 0u64)?
                         for u in users.view_of() {
                             write_line("${u.id}\t${u.email}\tdisabled=${u.disabled}")
                         }
+                        0u8
+                    } else if cmd == "user" && sub == "erase" {
+                        let uid = flag_value(args.clone(), "--id") ?? ""
+                        if uid.is_empty() {
+                            write_err("usage: vaelspire user erase --id <USER_ID>")
+                            2u8
+                        } else {
+                            let _ = vaelspire.core.erase_user_gdpr(tid, uid.clone(), cfg.digest_key.view_of(), now)?
+                            write_line("erased user id=${uid}")
+                            0u8
+                        }
+                    } else if cmd == "user" && sub == "suspend-bots" {
+                        let uid = flag_value(args.clone(), "--id") ?? ""
+                        let n = vaelspire.core.suspend_user_bots(tid, uid, "cli-suspend", now)?
+                        write_line("suspended_bots=${n}")
+                        0u8
+                    } else if cmd == "user" && sub == "inactivity-sweep" {
+                        let n = vaelspire.core.inactivity_sweep(tid, now)?
+                        write_line("swept=${n}")
                         0u8
                     } else if cmd == "org" && sub == "domain-list" {
                         let doms = vaelspire.core.list_org_domains(tid)?
@@ -318,10 +368,48 @@ pub fn main() -> u8 {
                             write_line("${d.id}\t${d.domain}\tverified=${d.verified}")
                         }
                         0u8
+                    } else if cmd == "org" && sub == "domain-add" {
+                        let dom = flag_value(args.clone(), "--domain") ?? ""
+                        let d = vaelspire.core.add_org_domain(tid, dom, now)?
+                        write_line("added domain id=${d.id} domain=${d.domain} txt=${d.txt_token}")
+                        0u8
+                    } else if cmd == "org" && sub == "domain-verify" {
+                        let id = flag_value(args.clone(), "--id") ?? ""
+                        vaelspire.core.mark_org_domain_verified(tid, id.clone(), now)?
+                        write_line("verified domain id=${id}")
+                        0u8
+                    } else if cmd == "org" && sub == "idp-list" {
+                        let idps = vaelspire.core.list_org_idps(tid)?
+                        for i in idps.view_of() {
+                            write_line("${i.id}\t${i.protocol}\t${i.name}\tenabled=${i.enabled}")
+                        }
+                        0u8
+                    } else if cmd == "org" && sub == "scim-token-create" {
+                        let name = flag_value(args.clone(), "--name") ?? "cli-scim"
+                        let (id, raw) = vaelspire.core.create_scim_token(tid, name, cfg.digest_key.view_of(), now)?
+                        write_line("id=${id}\ttoken=${raw}")
+                        0u8
                     } else if cmd == "rbac" && sub == "role-list" {
                         let roles = vaelspire.core.list_roles(tid, .None)?
                         for r in roles.view_of() {
                             write_line("${r.id}\t${r.name}\tapp=${r.app_id}")
+                        }
+                        0u8
+                    } else if cmd == "rbac" && sub == "role-create" {
+                        let name = flag_value(args.clone(), "--name") ?? ""
+                        let r = vaelspire.core.create_role(tid, "", name, "cli", false, now)?
+                        write_line("created role id=${r.id} name=${r.name}")
+                        0u8
+                    } else if cmd == "rbac" && sub == "perm-list" {
+                        let perms = vaelspire.core.list_permissions(tid, .None)?
+                        for pm in perms.view_of() {
+                            write_line("${pm.id}\t${pm.name}\tapp=${pm.app_id}")
+                        }
+                        0u8
+                    } else if cmd == "rbac" && sub == "group-list" {
+                        let groups = vaelspire.core.list_groups(tid)?
+                        for g in groups.view_of() {
+                            write_line("${g.id}\t${g.name}")
                         }
                         0u8
                     } else if cmd == "proxy" && sub == "list" {
@@ -329,6 +417,22 @@ pub fn main() -> u8 {
                         for a in apps.view_of() {
                             write_line("${a.id}\t${a.slug}\t${a.upstream_url}")
                         }
+                        0u8
+                    } else if cmd == "proxy" && sub == "create" {
+                        let slug = flag_value(args.clone(), "--slug") ?? ""
+                        let upstream = flag_value(args.clone(), "--upstream") ?? ""
+                        let name = flag_value(args.clone(), "--name") ?? slug.clone()
+                        let a = vaelspire.core.create_proxy_app(tid, slug, name, "", upstream, "", "", false, true, now)?
+                        write_line("created proxy app id=${a.id} slug=${a.slug}")
+                        0u8
+                    } else if cmd == "proxy" && sub == "delete" {
+                        let id = flag_value(args.clone(), "--id") ?? ""
+                        vaelspire.core.delete_proxy_app(tid, id.clone())?
+                        write_line("deleted proxy app id=${id}")
+                        0u8
+                    } else if cmd == "audit" && (sub == "summary" || sub.is_empty()) {
+                        let dash = vaelspire.core.get_admin_dashboard(tid, now)?
+                        write_line("audit_summary tenant=${dash.tenant_id} users=${dash.users_total} active_sessions=${dash.active_sessions_total}")
                         0u8
                     } else {
                         write_err("unknown command: ${cmd} ${sub}")

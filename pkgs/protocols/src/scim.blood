@@ -67,6 +67,36 @@ pub fn scim_group_json(id: str, display_name: str, member_ids: Vec<str>) -> str 
     try { out.to_str()? } catch { _ => "{}" }
 }
 
+pub fn scim_parse_username_filter(raw_filter: str) -> Option<str> {
+    let trimmed = raw_filter.trim()
+    if trimmed.is_empty() { return .None }
+    let lower = vaelspire.core.ascii_lower(trimmed.clone())
+    if !lower.starts_with("username eq ") { return .None }
+    let val = "${trimmed[12u64..trimmed.len()]}".trim().replace("\"", "")
+    if val.is_empty() { .None } else { .Some(val) }
+}
+
+pub fn scim_get_group_json(tenant_id: str, group_id: str) -> str needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let groups = vaelspire.core.list_groups(tenant_id)?
+    for g in groups.view_of() {
+        if g.id == group_id {
+            let members = vaelspire.core.list_group_members(g.id.clone())?
+            return scim_group_json(g.id.clone(), g.name.clone(), members)
+        }
+    }
+    fail .NotFound("SCIM group not found")
+}
+
+pub fn scim_delete_group(tenant_id: str, group_id: str) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec("DELETE FROM ${vaelspire.core.qi(d, "vs_group_member")?} WHERE group_id = ${vaelspire.core.ph(d, 1u64)}", [vaelspire.core.vtext(group_id.clone())])?
+    vaelspire.core.db_exec("DELETE FROM ${vaelspire.core.qi(d, "vs_group_role")?} WHERE group_id = ${vaelspire.core.ph(d, 1u64)}", [vaelspire.core.vtext(group_id.clone())])?
+    let n = vaelspire.core.db_exec_rows("DELETE FROM ${vaelspire.core.qi(d, "vs_group")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND id = ${vaelspire.core.ph(d, 2u64)}", [vaelspire.core.vtext(tenant_id), vaelspire.core.vtext(group_id)])?
+    if n == 0u64 {
+        fail .NotFound("SCIM group not found")
+    }
+}
+
 pub fn scim_list_groups_json(tenant_id: str) -> str needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
     let groups = vaelspire.core.list_groups(tenant_id)?
     let out = std.bytes.Bytes.new()

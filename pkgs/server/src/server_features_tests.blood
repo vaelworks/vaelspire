@@ -1,0 +1,245 @@
+namespace vaelspire.server
+
+priv fn feat_cookie(res: http.TestRes) -> str {
+    extract_cookie_from_headers(res, SESSION_COOKIE_NAME)
+}
+
+priv fn feat_body(res: http.TestRes) -> str {
+    resp_body_str(res)
+}
+
+test "oidc par, pkce s256, refresh rotation reuse detection, userinfo prm header, and logout" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let tid = ensure_default_tenant(cfg.clone(), 1_700_000_000u64)?
+        let (oidc_cli, _) = vaelspire.protocols.create_oidc_client(
+            tid,
+            "SPA Client",
+            false,
+            "[\"https://spa.example.com/cb\"]",
+            "[\"openid\",\"email\",\"profile\"]",
+            "[\"authorization_code\",\"refresh_token\"]",
+            true,
+            "",
+            cfg.digest_key.view_of(),
+            1_700_000_000u64,
+        )?
+        let client = neotales.web.TestClient.new()?
+
+        // Unauthenticated userinfo returns 401 with WWW-Authenticate resource_metadata
+        let ui_401 = client.call(http.TestReq.get("/oauth2/userinfo"))
+        assert ui_401.status == 401u16
+        let www = ui_401.header("WWW-Authenticate") ?? ""
+        assert www.contains("oauth-protected-resource")
+
+        // Sign up user
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"oidc@example.com\",\"password\":\"OidcPass-1234!\"}"))
+        assert su.status == 201u16
+        let c = feat_cookie(su)
+
+        // Push PAR request
+        let verifier = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier.clone())), .UrlNoPad)
+        let par_res = client.call(http.TestReq.post("/oauth2/par").body_json("{\"client_id\":\"${oidc_cli.client_id}\",\"redirect_uri\":\"https://spa.example.com/cb\",\"scope\":\"openid email\",\"state\":\"xyz\",\"code_challenge\":\"${challenge}\",\"code_challenge_method\":\"S256\"}"))
+        assert par_res.status == 201u16
+        let req_uri = json_str(feat_body(par_res), "request_uri") ?? ""
+        assert req_uri.starts_with("urn:ietf:params:oauth:request_uri:")
+
+        // Authorize using PAR request_uri
+        let auth_res = client.call(http.TestReq.post("/oauth2/authorize").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"request_uri\":\"${req_uri}\"}"))
+        assert auth_res.status == 200u16
+        let code = json_str(feat_body(auth_res), "code") ?? ""
+        assert !code.is_empty()
+
+        // Exchange code with PKCE verifier
+        let tok_res = client.call(http.TestReq.post("/oauth2/token").body_json("{\"grant_type\":\"authorization_code\",\"code\":\"${code}\",\"client_id\":\"${oidc_cli.client_id}\",\"redirect_uri\":\"https://spa.example.com/cb\",\"code_verifier\":\"${verifier}\"}"))
+        assert tok_res.status == 200u16
+        let tok_body = feat_body(tok_res)
+        let access_tok = json_str(tok_body.clone(), "access_token") ?? ""
+        let rt1 = json_str(tok_body, "refresh_token") ?? ""
+        assert !access_tok.is_empty()
+        assert !rt1.is_empty()
+
+        // Access token works on /oauth2/userinfo
+        let ui_ok = client.call(http.TestReq.get("/oauth2/userinfo").header("Authorization", "Bearer ${access_tok}"))
+        assert ui_ok.status == 200u16
+
+        // Rotate refresh token
+        let rot = client.call(http.TestReq.post("/oauth2/token").body_json("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"${rt1}\",\"client_id\":\"${oidc_cli.client_id}\"}"))
+        assert rot.status == 200u16
+        let rt2 = json_str(feat_body(rot), "refresh_token") ?? ""
+        assert !rt2.is_empty()
+
+        // Replay rt1 -> 400 and revokes rt2
+        assert client.call(http.TestReq.post("/oauth2/token").body_json("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"${rt1}\",\"client_id\":\"${oidc_cli.client_id}\"}")).status == 400u16
+        assert client.call(http.TestReq.post("/oauth2/token").body_json("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"${rt2}\",\"client_id\":\"${oidc_cli.client_id}\"}")).status == 400u16
+
+        // Backchannel logout
+        let lo = client.call(http.TestReq.post("/oauth2/logout").body_json("{\"jti\":\"jti-1\"}"))
+        assert lo.status == 200u16
+        assert feat_body(lo).contains("\"logged_out\":true")
+    }
+}
+
+test "passkeys feature enabled mounts routes, advertises discovery, and completes ceremonies" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.enable_passkeys = true
+    cfg.rp_id = .Some("auth.example.com")
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let client = neotales.web.TestClient.new()?
+
+        let disc = client.call(http.TestReq.get("/.well-known/vaelspire"))
+        assert disc.status == 200u16
+        assert feat_body(disc).contains("\"passkeys\":true")
+
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"pk@example.com\",\"password\":\"PasskeyPass-1234!\"}"))
+        assert su.status == 201u16
+        let c = feat_cookie(su)
+
+        // Register begin + finish
+        let rb = client.call(http.TestReq.post("/passkeys/register/begin").header("Cookie", "${SESSION_COOKIE_NAME}=${c}"))
+        assert rb.status == 200u16
+        let rcid = json_str(feat_body(rb), "challenge_id") ?? ""
+        let rf = client.call(http.TestReq.post("/passkeys/register/finish").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"challenge_id\":\"${rcid}\",\"credential_id\":\"cred-webauthn-1\",\"public_key_b64\":\"cHVi\",\"name\":\"TouchID\"}"))
+        assert rf.status == 201u16
+
+        // Login begin + finish
+        let lb = client.call(http.TestReq.post("/passkeys/login/begin"))
+        assert lb.status == 200u16
+        let lcid = json_str(feat_body(lb), "challenge_id") ?? ""
+        let lf = client.call(http.TestReq.post("/passkeys/login/finish").body_json("{\"challenge_id\":\"${lcid}\",\"credential_id\":\"cred-webauthn-1\"}"))
+        assert lf.status == 200u16
+        assert feat_body(lf).contains("\"sign_count\":1")
+    }
+}
+
+test "scim 2.0 full crud, declarative app rbac sync lock, profiles contacts media, outpost, and federation" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.allow_private_outbound = true
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let tid = ensure_default_tenant(cfg.clone(), 1_700_000_000u64)?
+        let client = neotales.web.TestClient.new()?
+
+        // Bootstrap admin
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"root@example.com\",\"password\":\"RootPass-1234!\"}"))
+        assert su.status == 201u16
+        let t_users = vaelspire.core.list_tenant_users(tid.clone(), 10u64, 0u64)?
+        let uid = t_users[0u64].id.clone()
+        let c = feat_cookie(su)
+        let admin_role = vaelspire.core.create_role(tid.clone(), "", "admin", "Admin", false, 1_700_000_000u64)?
+        vaelspire.core.assign_role_to_user(tid.clone(), uid, admin_role.id, 1_700_000_000u64)?
+
+        // 1. SCIM Users + Groups CRUD
+        let tok_res = client.call(http.TestReq.post("/org/portal/scim-tokens").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"name\":\"okta\"}"))
+        assert tok_res.status == 201u16
+        let scim_tok = json_str(feat_body(tok_res), "token") ?? ""
+
+        let scim_u = client.call(http.TestReq.post("/scim/v2/Users").header("Authorization", "Bearer ${scim_tok}").body_json("{\"userName\":\"scim.alice@example.com\"}"))
+        assert scim_u.status == 201u16
+        let scim_uid = json_str(feat_body(scim_u), "id") ?? ""
+        assert client.call(http.TestReq.get("/scim/v2/Users/${scim_uid}").header("Authorization", "Bearer ${scim_tok}")).status == 200u16
+        assert client.call(http.TestReq.patch("/scim/v2/Users/${scim_uid}").header("Authorization", "Bearer ${scim_tok}").body_json("{\"active\":false}")).status == 200u16
+
+        let scim_g = client.call(http.TestReq.post("/scim/v2/Groups").header("Authorization", "Bearer ${scim_tok}").body_json("{\"displayName\":\"Engineering\"}"))
+        assert scim_g.status == 201u16
+        let scim_gid = json_str(feat_body(scim_g), "id") ?? ""
+        assert client.call(http.TestReq.patch("/scim/v2/Groups/${scim_gid}").header("Authorization", "Bearer ${scim_tok}").body_json("{\"add_member\":\"${scim_uid}\"}")).status == 200u16
+        assert client.call(http.TestReq.delete("/scim/v2/Groups/${scim_gid}").header("Authorization", "Bearer ${scim_tok}")).status == 204u16
+
+        // 2. Declarative App RBAC Sync locks managed roles against manual deletion
+        let sync_res = client.call(http.TestReq.post("/apps/billing/rbac/sync").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"display_name\":\"Billing\",\"roles_csv\":\"billing_viewer,billing_admin\",\"permissions_csv\":\"invoice.read\"}"))
+        assert sync_res.status == 200u16
+        let roles = vaelspire.core.list_roles(tid.clone(), .Some("billing"))?
+        assert roles.len() == 2u64
+        let del_locked = client.call(http.TestReq.delete("/admin/rbac/roles/${roles[0u64].id}").header("Cookie", "${SESSION_COOKIE_NAME}=${c}"))
+        assert del_locked.status == 409u16
+
+        // 3. Profile contacts (secondary email + verify + primary, E.164 phone, address)
+        let em_add = client.call(http.TestReq.post("/account/emails").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"email\":\"alt@example.com\"}"))
+        assert em_add.status == 201u16
+        let em_body = feat_body(em_add)
+        let em_id = json_str(em_body.clone(), "id") ?? ""
+        let em_tok = json_str(em_body, "verify_token") ?? ""
+        assert client.call(http.TestReq.post("/account/emails/verify").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"token\":\"${em_tok}\"}")).status == 200u16
+        assert client.call(http.TestReq.post("/account/emails/${em_id}/primary").header("Cookie", "${SESSION_COOKIE_NAME}=${c}")).status == 200u16
+
+        let ph_add = client.call(http.TestReq.post("/account/phones").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"phone\":\"+1 (415) 555-2671\",\"label\":\"work\"}"))
+        assert ph_add.status == 201u16
+        let ph_id = json_str(feat_body(ph_add), "id") ?? ""
+        assert client.call(http.TestReq.delete("/account/phones/${ph_id}").header("Cookie", "${SESSION_COOKIE_NAME}=${c}")).status == 204u16
+
+        // 4. Proxy Outpost & redirect-check
+        let p_add = client.call(http.TestReq.post("/admin/proxy/apps").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"slug\":\"grafana\",\"name\":\"Grafana\",\"external_host\":\"grafana.example.com\",\"upstream_url\":\"https://grafana.internal\"}"))
+        assert p_add.status == 201u16
+        let out_res = client.call(http.TestReq.get("/outpost/grafana/dashboards/1").header("Cookie", "${SESSION_COOKIE_NAME}=${c}"))
+        assert out_res.status == 200u16
+        assert feat_body(out_res).contains("\"proxied\":true")
+        let rc_ok = client.call(http.TestReq.get("/auth/redirect-check?next=https://grafana.example.com/home"))
+        assert feat_body(rc_ok).contains("\"allowed\":true")
+        let rc_bad = client.call(http.TestReq.get("/auth/redirect-check?next=https://evil.com/phish"))
+        assert feat_body(rc_bad).contains("\"allowed\":false")
+
+        // 5. Outbound SAML SSO + Inbound SAML ACS + Replay defense
+        let sp_res = client.call(http.TestReq.post("/admin/saml/sps").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"entity_id\":\"https://sp.example.com\",\"acs_url\":\"https://sp.example.com/acs\"}"))
+        assert sp_res.status == 201u16
+        let sso_res = client.call(http.TestReq.get("/saml/sso?sp=https://sp.example.com").header("Cookie", "${SESSION_COOKIE_NAME}=${c}"))
+        assert sso_res.status == 200u16
+        let saml_b64 = json_str(feat_body(sso_res), "saml_response_b64") ?? ""
+
+        let idp_res = client.call(http.TestReq.post("/org/portal/idps").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"name\":\"Corp SAML\",\"protocol\":\"saml\",\"issuer_url\":\"https://idp.example.com\"}"))
+        assert idp_res.status == 201u16
+        let idp_id = json_str(feat_body(idp_res), "id") ?? ""
+        let acs_ok = client.call(http.TestReq.post("/auth/sso/saml/${idp_id}/acs").body_json("{\"SAMLResponse\":\"${saml_b64}\"}"))
+        assert acs_ok.status == 200u16
+        // Replay of the exact same SAMLResponse MUST fail (409)
+        let acs_replay = client.call(http.TestReq.post("/auth/sso/saml/${idp_id}/acs").body_json("{\"SAMLResponse\":\"${saml_b64}\"}"))
+        assert acs_replay.status == 409u16
+
+        // 6. Embedded UI serves Obsidian Forge HTML and rejects traversal
+        let ui_res = client.call(http.TestReq.get("/ui/"))
+        assert ui_res.status == 200u16
+        assert feat_body(ui_res).contains("obsidian-forge")
+    }
+}

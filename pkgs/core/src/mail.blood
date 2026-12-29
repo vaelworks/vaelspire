@@ -95,6 +95,70 @@ pub fn create_mail_provider(
     }
 }
 
+pub fn get_mail_provider(tenant_id: str, provider_id: str) -> MailProvider needs { neotales.db.Db } fails { CoreError } {
+    let d = dialect()
+    let sql = "SELECT id, tenant_id, name, kind, from_address, from_name, config_json, enabled, is_default, created_at, updated_at FROM ${qi(d, "vs_mail_provider")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}"
+    let rows = db_query(sql, [vtext(tenant_id), vtext(provider_id)])?
+    if rows.is_empty() {
+        fail .NotFound("mail provider not found")
+    }
+    let row = rows[0u64].clone()
+    MailProvider {
+        id: rt(row.clone(), "id")?,
+        tenant_id: rt(row.clone(), "tenant_id")?,
+        name: rt(row.clone(), "name")?,
+        kind: rt(row.clone(), "kind")?,
+        from_address: rt(row.clone(), "from_address")?,
+        from_name: rt(row.clone(), "from_name")?,
+        config_json: rt(row.clone(), "config_json")?,
+        enabled: rb(row.clone(), "enabled")?,
+        is_default: rb(row.clone(), "is_default")?,
+        created_at: ru(row.clone(), "created_at")?,
+        updated_at: ru(row, "updated_at")?,
+    }
+}
+
+pub fn update_mail_provider(
+    tenant_id: str,
+    provider_id: str,
+    name: Option<str>,
+    from_address: Option<str>,
+    from_name: Option<str>,
+    config_json: Option<str>,
+    enabled: Option<bool>,
+    is_default: Option<bool>,
+    now: u64,
+) -> MailProvider needs { neotales.db.Db } fails { CoreError } {
+    let cur = get_mail_provider(tenant_id.clone(), provider_id.clone())?
+    let new_name = match name { .Some(v) => v.clone(), .None => cur.name.clone() }
+    let new_from = match from_address { .Some(v) => v.clone(), .None => cur.from_address.clone() }
+    let new_from_name = match from_name { .Some(v) => v.clone(), .None => cur.from_name.clone() }
+    let new_cfg = match config_json { .Some(v) => v.clone(), .None => cur.config_json.clone() }
+    let new_enabled = enabled ?? cur.enabled
+    let new_default = is_default ?? cur.is_default
+    let d = dialect()
+    if new_default {
+        db_exec("UPDATE ${qi(d, "vs_mail_provider")?} SET is_default = 0 WHERE tenant_id = ${ph(d, 1u64)}", [vtext(tenant_id.clone())])?
+    }
+    db_exec(
+        "UPDATE ${qi(d, "vs_mail_provider")?} SET name = ${ph(d, 1u64)}, from_address = ${ph(d, 2u64)}, from_name = ${ph(d, 3u64)}, config_json = ${ph(d, 4u64)}, enabled = ${ph(d, 5u64)}, is_default = ${ph(d, 6u64)}, updated_at = ${ph(d, 7u64)} WHERE tenant_id = ${ph(d, 8u64)} AND id = ${ph(d, 9u64)}",
+        [vtext(new_name.clone()), vtext(new_from.clone()), vtext(new_from_name.clone()), vtext(new_cfg.clone()), vbool(new_enabled), vbool(new_default), vbig(now), vtext(tenant_id.clone()), vtext(provider_id.clone())],
+    )?
+    MailProvider {
+        id: cur.id,
+        tenant_id: cur.tenant_id,
+        name: new_name,
+        kind: cur.kind,
+        from_address: new_from,
+        from_name: new_from_name,
+        config_json: new_cfg,
+        enabled: new_enabled,
+        is_default: new_default,
+        created_at: cur.created_at,
+        updated_at: now,
+    }
+}
+
 pub fn delete_mail_provider(tenant_id: str, provider_id: str) -> () needs { neotales.db.Db } fails { CoreError } {
     let d = dialect()
     let sql = "DELETE FROM ${qi(d, "vs_mail_provider")?} WHERE tenant_id = ${ph(d, 1u64)} AND id = ${ph(d, 2u64)}"

@@ -1,0 +1,182 @@
+namespace vaelspire.protocols
+
+// WebAuthn / Passkey ceremony state and credential store.
+
+@derive(Eq, Show)
+pub struct PasskeyCredential {
+    pub id: str
+    pub tenant_id: str
+    pub user_id: str
+    pub credential_id: str
+    pub public_key_b64: str
+    pub name: str
+    pub sign_count: u64
+    pub created_at: u64
+    pub last_used_at: u64
+}
+
+@derive(Eq, Show)
+pub struct PasskeyChallenge {
+    pub challenge_id: str
+    pub challenge_b64: str
+    pub rp_id: str
+    pub ceremony: str
+    pub expires_at: u64
+}
+
+pub fn begin_passkey_ceremony(
+    tenant_id: str,
+    user_id: str,
+    ceremony: str,
+    rp_id: str,
+    ttl_secs: u64,
+    now: u64,
+) -> PasskeyChallenge needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    let cid = vaelspire.core.new_id()?
+    let rand_bytes = try { std.sys.Random.bytes(32u64)? } catch { _ => fail .Crypto("random failed") }
+    let challenge_b64 = std.enc.base64_str(rand_bytes.view_of(), .UrlNoPad)
+    let exp = now + ttl_secs
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_passkey_challenge")?} (challenge_id, tenant_id, user_id, ceremony, challenge_b64, used, expires_at, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, 0, ${vaelspire.core.ph(d, 6u64)}, ${vaelspire.core.ph(d, 7u64)})",
+        [vaelspire.core.vtext(cid.clone()), vaelspire.core.vtext(tenant_id), vaelspire.core.vtext(user_id), vaelspire.core.vtext(ceremony.clone()), vaelspire.core.vtext(challenge_b64.clone()), vaelspire.core.vbig(exp), vaelspire.core.vbig(now)],
+    )?
+    PasskeyChallenge {
+        challenge_id: cid,
+        challenge_b64,
+        rp_id: rp_id.clone(),
+        ceremony: ceremony.clone(),
+        expires_at: exp,
+    }
+}
+
+pub fn consume_passkey_challenge(
+    tenant_id: str,
+    challenge_id: str,
+    expected_ceremony: str,
+    now: u64,
+) -> (str, str) needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT user_id, ceremony, challenge_b64, used, expires_at FROM ${vaelspire.core.qi(d, "vs_passkey_challenge")?} WHERE challenge_id = ${vaelspire.core.ph(d, 1u64)} AND tenant_id = ${vaelspire.core.ph(d, 2u64)}",
+        [vaelspire.core.vtext(challenge_id.clone()), vaelspire.core.vtext(tenant_id)],
+    )?
+    if rows.is_empty() {
+        fail .Unauthorized("invalid passkey challenge")
+    }
+    let row = rows[0u64].clone()
+    if vaelspire.core.rb(row.clone(), "used")? {
+        fail .Unauthorized("passkey challenge already consumed")
+    }
+    if vaelspire.core.ru(row.clone(), "expires_at")? < now {
+        fail .Unauthorized("passkey challenge expired")
+    }
+    if vaelspire.core.rt(row.clone(), "ceremony")? != expected_ceremony {
+        fail .Unauthorized("passkey ceremony mismatch")
+    }
+    let updated = vaelspire.core.db_exec_rows(
+        "UPDATE ${vaelspire.core.qi(d, "vs_passkey_challenge")?} SET used = 1 WHERE challenge_id = ${vaelspire.core.ph(d, 1u64)} AND used = 0",
+        [vaelspire.core.vtext(challenge_id)],
+    )?
+    if updated == 0u64 {
+        fail .Unauthorized("passkey challenge already consumed")
+    }
+    (vaelspire.core.rt(row.clone(), "user_id")?, vaelspire.core.rt(row, "challenge_b64")?)
+}
+
+pub fn register_passkey_credential(
+    tenant_id: str,
+    user_id: str,
+    credential_id: str,
+    public_key_b64: str,
+    name: str,
+    now: u64,
+) -> PasskeyCredential needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
+    if credential_id.trim().is_empty() || public_key_b64.trim().is_empty() {
+        fail .InvalidInput("credential_id and public_key_b64 are required")
+    }
+    let id = vaelspire.core.new_id()?
+    let d = vaelspire.core.dialect()
+    vaelspire.core.db_exec(
+        "INSERT INTO ${vaelspire.core.qi(d, "vs_passkey_credential")?} (id, tenant_id, user_id, credential_id, public_key_b64, name, sign_count, created_at, last_used_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, 0, ${vaelspire.core.ph(d, 7u64)}, 0)",
+        [vaelspire.core.vtext(id.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(user_id.clone()), vaelspire.core.vtext(credential_id.clone()), vaelspire.core.vtext(public_key_b64.clone()), vaelspire.core.vtext(name.clone()), vaelspire.core.vbig(now)],
+    )?
+    PasskeyCredential {
+        id,
+        tenant_id: tenant_id.clone(),
+        user_id: user_id.clone(),
+        credential_id: credential_id.clone(),
+        public_key_b64: public_key_b64.clone(),
+        name: name.clone(),
+        sign_count: 0u64,
+        created_at: now,
+        last_used_at: 0u64,
+    }
+}
+
+pub fn lookup_passkey_by_credential_id(
+    tenant_id: str,
+    credential_id: str,
+    now: u64,
+) -> PasskeyCredential needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT id, tenant_id, user_id, credential_id, public_key_b64, name, sign_count, created_at, last_used_at FROM ${vaelspire.core.qi(d, "vs_passkey_credential")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND credential_id = ${vaelspire.core.ph(d, 2u64)}",
+        [vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(credential_id.clone())],
+    )?
+    if rows.is_empty() {
+        fail .NotFound("passkey credential not found")
+    }
+    let row = rows[0u64].clone()
+    let id = vaelspire.core.rt(row.clone(), "id")?
+    let sc = vaelspire.core.ru(row.clone(), "sign_count")? + 1u64
+    vaelspire.core.db_exec(
+        "UPDATE ${vaelspire.core.qi(d, "vs_passkey_credential")?} SET sign_count = ${vaelspire.core.ph(d, 1u64)}, last_used_at = ${vaelspire.core.ph(d, 2u64)} WHERE id = ${vaelspire.core.ph(d, 3u64)}",
+        [vaelspire.core.vbig(sc), vaelspire.core.vbig(now), vaelspire.core.vtext(id.clone())],
+    )?
+    PasskeyCredential {
+        id,
+        tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+        user_id: vaelspire.core.rt(row.clone(), "user_id")?,
+        credential_id: vaelspire.core.rt(row.clone(), "credential_id")?,
+        public_key_b64: vaelspire.core.rt(row.clone(), "public_key_b64")?,
+        name: vaelspire.core.rt(row.clone(), "name")?,
+        sign_count: sc,
+        created_at: vaelspire.core.ru(row, "created_at")?,
+        last_used_at: now,
+    }
+}
+
+pub fn list_user_passkeys(tenant_id: str, user_id: str) -> Vec<PasskeyCredential> needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT id, tenant_id, user_id, credential_id, public_key_b64, name, sign_count, created_at, last_used_at FROM ${vaelspire.core.qi(d, "vs_passkey_credential")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND user_id = ${vaelspire.core.ph(d, 2u64)} ORDER BY created_at ASC",
+        [vaelspire.core.vtext(tenant_id), vaelspire.core.vtext(user_id)],
+    )?
+    let out: Vec<PasskeyCredential> = []
+    for row in rows.view_of() {
+        out.push(PasskeyCredential {
+            id: vaelspire.core.rt(row.clone(), "id")?,
+            tenant_id: vaelspire.core.rt(row.clone(), "tenant_id")?,
+            user_id: vaelspire.core.rt(row.clone(), "user_id")?,
+            credential_id: vaelspire.core.rt(row.clone(), "credential_id")?,
+            public_key_b64: vaelspire.core.rt(row.clone(), "public_key_b64")?,
+            name: vaelspire.core.rt(row.clone(), "name")?,
+            sign_count: vaelspire.core.ru(row.clone(), "sign_count")?,
+            created_at: vaelspire.core.ru(row.clone(), "created_at")?,
+            last_used_at: vaelspire.core.ru(row.clone(), "last_used_at")?,
+        })
+    }
+    out
+}
+
+pub fn delete_user_passkey(tenant_id: str, user_id: str, passkey_id: str) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let n = vaelspire.core.db_exec_rows(
+        "DELETE FROM ${vaelspire.core.qi(d, "vs_passkey_credential")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND user_id = ${vaelspire.core.ph(d, 2u64)} AND id = ${vaelspire.core.ph(d, 3u64)}",
+        [vaelspire.core.vtext(tenant_id), vaelspire.core.vtext(user_id), vaelspire.core.vtext(passkey_id)],
+    )?
+    if n == 0u64 {
+        fail .NotFound("passkey not found")
+    }
+}

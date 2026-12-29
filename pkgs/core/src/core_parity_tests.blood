@@ -1,0 +1,144 @@
+namespace vaelspire.core
+
+test "wildcard and exact domain matching avoids suffix spoofing" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+    } {
+        let cfg = VaelspireConfig.for_testing()
+        apply_all_schemas(cfg)?
+        let _ = create_email_rule("t1", "block_domain", "evil.com", "spam", 1000u64)?
+        // Exact domain blocked
+        let r1 = try check_email_allowed("t1", "user@evil.com")
+        assert r1 is .Err(_)
+        // Suffix spoofing (`not-evil.com`) must NOT match `evil.com`
+        let r2 = try check_email_allowed("t1", "user@not-evil.com")
+        assert r2 is .Ok(_)
+        // Unrelated domain allowed
+        let r3 = try check_email_allowed("t1", "user@good.org")
+        assert r3 is .Ok(_)
+    }
+}
+
+test "claim mapping validation blocks super_admin escalation" {
+    let bad_rules: Vec<ClaimRule> = [
+        ClaimRule { source_claim: "groups", op: "equals", match_value: "corp-super", target_role: "super_admin" },
+    ]
+    let res = try validate_claim_rules(bad_rules)
+    assert res is .Err(_)
+
+    let ok_rules: Vec<ClaimRule> = [
+        ClaimRule { source_claim: "groups", op: "equals", match_value: "eng", target_role: "developer" },
+        ClaimRule { source_claim: "groups", op: "equals", match_value: "ops", target_role: "admin" },
+    ]
+    validate_claim_rules(ok_rules.clone())?
+    let claims: Map<str, Vec<str>> = Map.new()
+    claims.insert("groups", ["eng", "unknown", "ops"])
+    let mapped = evaluate_claim_mapping(claims, ok_rules)
+    assert mapped.roles.contains("developer")
+    assert mapped.roles.contains("admin")
+    assert !mapped.roles.contains("super_admin")
+}
+
+test "redact_db_url redacts passwords and tokens across dialects" {
+    let pg = redact_db_url("postgres://admin:topsecret@db.internal:5432/vaelspire")
+    assert !pg.contains("topsecret")
+    assert pg.contains("db.internal:5432")
+
+    let my = redact_db_url("mysql://root:hunter2@10.0.0.5:3306/vael")
+    assert !my.contains("hunter2")
+
+    let sq = redact_db_url("sqlite://:memory:")
+    assert sq == "sqlite://:memory:"
+}
+
+test "conditional migrations skip disabled modules and compile for all dialects" {
+    let cfg = VaelspireConfig.for_testing()
+    cfg.enable_oidc = false
+    cfg.enable_saml = false
+    cfg.enable_passkeys = false
+    let mods = vaelspire_migration_modules(cfg.clone())
+    let names: Vec<str> = []
+    for m in mods.view_of() {
+        names.push(m.name.clone())
+    }
+    assert !names.contains("vaelspire_oidc")
+    assert !names.contains("vaelspire_saml")
+    assert !names.contains("vaelspire_passkeys")
+    assert names.contains("vaelspire_profiles")
+
+    cfg.enable_passkeys = true
+    let mods2 = vaelspire_migration_modules(cfg)
+    let has_pk = false
+    for m in mods2.view_of() {
+        if m.name == "vaelspire_passkeys" { has_pk = true }
+    }
+    assert has_pk
+
+    // Verify DDL compiles cleanly for SQLite, Postgres, and MySQL dialects
+    assert oidc_schema_sql(.Sqlite).contains("vs_oidc_par")
+    assert oidc_schema_sql(.Postgres).contains("vs_oidc_refresh_token")
+    assert oidc_schema_sql(.Mysql).contains("vs_oidc_auth_code")
+    assert passkeys_schema_sql(.Postgres).contains("vs_passkey_credential")
+}
+
+test "strict E.164 phone normalization and uppercase forensic email hashing" {
+    assert normalize_e164_phone("+1 (415) 555-2671")? == "+14155552671"
+    assert normalize_e164_phone("+44 20 7946 0958")? == "+442079460958"
+    assert (try normalize_e164_phone("4155552671")) is .Err(_)
+    assert (try normalize_e164_phone("+0123456789")) is .Err(_)
+    assert (try normalize_e164_phone("+123")) is .Err(_)
+
+    let key = derive_32_bytes("forensic-test-key")
+    let h1 = forensic_email_hash(key.view_of(), "Alice@Example.com")
+    let h2 = forensic_email_hash(key.view_of(), "  alice@example.com  ")
+    let h3 = forensic_email_hash(key.view_of(), "ALICE@EXAMPLE.COM")
+    assert h1 == h2
+    assert h2 == h3
+    assert h1.len() == 64u64
+}
+
+test "security path traversal normalization, return URL open-redirect blocking, and CSRF origin checks" {
+    assert normalize_http_path("/public/../admin/secret") == "/admin/secret"
+    assert normalize_http_path("/public/%2e%2e/admin") == "/admin"
+    assert normalize_http_path("/a//b/./c\\..\\d?foo=1") == "/a/b/d"
+    assert normalize_http_path("/../../../etc/passwd") == "/etc/passwd"
+
+    let hosts: Vec<str> = ["app.example.com", "portal.example.com"]
+    assert validate_return_url("/dashboard", hosts.clone())
+    assert validate_return_url("https://app.example.com/callback", hosts.clone())
+    assert !validate_return_url("https://evil.com/steal", hosts.clone())
+    assert !validate_return_url("//evil.com/steal", hosts.clone())
+    assert !validate_return_url("javascript:alert(1)", hosts.clone())
+    assert !validate_return_url("https://app.example.com@evil.com/", hosts)
+
+    let allowed_origins: Vec<str> = ["https://auth.example.com"]
+    assert check_csrf_origin("GET", .Some("https://evil.com"), .None, allowed_origins.clone(), .Some("auth.example.com"))
+    assert check_csrf_origin("POST", .Some("https://auth.example.com"), .None, allowed_origins.clone(), .Some("auth.example.com"))
+    assert !check_csrf_origin("POST", .Some("https://evil.com"), .None, allowed_origins.clone(), .Some("auth.example.com"))
+    assert !check_csrf_origin("DELETE", .Some("null"), .None, allowed_origins, .Some("auth.example.com"))
+}
+
+test "db-backed rate limiter returns retry_after and resets after window" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+    } {
+        let cfg = VaelspireConfig.for_testing()
+        apply_all_schemas(cfg)?
+        let (a1, _) = check_rate_limit("auth:alice", 2u64, 60u64, 1000u64)?
+        let (a2, _) = check_rate_limit("auth:alice", 2u64, 60u64, 1010u64)?
+        let (a3, retry) = check_rate_limit("auth:alice", 2u64, 60u64, 1020u64)?
+        assert a1
+        assert a2
+        assert !a3
+        assert retry == 40u64
+        // After window expires, bucket resets
+        let (a4, _) = check_rate_limit("auth:alice", 2u64, 60u64, 1061u64)?
+        assert a4
+    }
+}

@@ -39,7 +39,12 @@ pub fn ensure_default_tenant(cfg: vaelspire.core.VaelspireConfig, now: u64) -> s
 }
 
 pub fn resolve_tenant_id(ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> str needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
-    if ctx.header("x-vael-admin-tenant") is .Some(hdr) && !hdr.trim().is_empty() {
+    // 1. Explicit tenant headers (`X-Vael-Admin-Tenant` or `X-Tenant-Id`)
+    let explicit: Option<str> = match ctx.header("x-vael-admin-tenant") {
+        .Some(v) => if !v.trim().is_empty() { .Some(v.trim()) } else { ctx.header("x-tenant-id") },
+        .None => ctx.header("x-tenant-id"),
+    }
+    if explicit is .Some(hdr) && !hdr.trim().is_empty() {
         let target = hdr.trim()
         let tenants = vaelspire.core.list_tenants()?
         for t in tenants.view_of() {
@@ -48,6 +53,23 @@ pub fn resolve_tenant_id(ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireCon
             }
         }
         return target
+    }
+    // 2. Host-based subdomain resolution (e.g. `acme.auth.example.com` -> tenant `acme`)
+    if ctx.header("host") is .Some(raw_host) && !raw_host.trim().is_empty() {
+        let colon = try { raw_host.find(":")? } catch { _ => raw_host.len() }
+        let host = vaelspire.core.ascii_lower("${raw_host[0u64..colon]}".trim())
+        if host.contains(".") {
+            let dot = try { host.find(".")? } catch { _ => 0u64 }
+            let sub = "${host[0u64..dot]}"
+            if !sub.is_empty() && sub != "www" && sub != "localhost" && sub != "127" {
+                let tenants = vaelspire.core.list_tenants()?
+                for t in tenants.view_of() {
+                    if vaelspire.core.ascii_lower(t.name.clone()) == sub || t.id == sub {
+                        return t.id.clone()
+                    }
+                }
+            }
+        }
     }
     ensure_default_tenant(cfg, now)?
 }
@@ -137,4 +159,54 @@ priv fn build_session_principal(sess: neotales.auth.Session, via_cookie: bool) -
 
 pub fn Principal.is_admin(p: Principal) -> bool {
     p.roles.contains("admin") || p.roles.contains("owner") || p.roles.contains("super_admin")
+}
+
+pub fn Principal.is_super_admin(p: Principal) -> bool {
+    p.roles.contains("super_admin") || p.roles.contains("owner")
+}
+
+/// Verifies a cookie-authenticated mutation against CSRF `Origin`/`Referer` rules.
+/// Returns `Option.Some(403 response)` if blocked, `Option.None` if allowed.
+pub fn enforce_csrf_if_cookie(ctx: neotales.web.Ctx, p: Principal, cfg: vaelspire.core.VaelspireConfig) -> Option<http.Response> {
+    if !p.via_cookie {
+        return .None
+    }
+    let allowed = vaelspire.core.check_csrf_origin(
+        "${ctx.req.head.method}",
+        ctx.header("origin"),
+        ctx.header("referer"),
+        cfg.allowed_origins.clone(),
+        ctx.header("host"),
+    )
+    if !allowed {
+        return .Some(json_err(403u16, "CSRF origin check failed"))
+    }
+    .None
+}
+
+/// Verifies per-org SCIM bearer token and returns the associated `tenant_id`.
+pub fn resolve_scim_tenant(ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig) -> Option<str> needs { neotales.db.Db } {
+    let tok = match ctx.bearer() {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    try { vaelspire.core.verify_scim_token(tok, cfg.digest_key)? } catch { _ => .None }
+}
+
+/// Checks rate limit for a given bucket key and returns a 429 response with `Retry-After` if exceeded.
+pub fn enforce_rate_limit(
+    bucket: str,
+    max_per_min: u32,
+    cfg: vaelspire.core.VaelspireConfig,
+    now: u64,
+) -> Option<http.Response> needs { neotales.db.Db } {
+    if !cfg.rate_limit_enabled || max_per_min == 0u32 {
+        return .None
+    }
+    let res = try { vaelspire.core.check_rate_limit(bucket, max_per_min.to_u64(), 60u64, now)? } catch { _ => return .None }
+    if !res.0 {
+        let r = json_err(429u16, "rate limit exceeded")
+        return .Some(r.with_header("Retry-After", "${res.1}"))
+    }
+    .None
 }

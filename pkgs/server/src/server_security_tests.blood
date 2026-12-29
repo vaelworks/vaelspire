@@ -1,0 +1,191 @@
+namespace vaelspire.server
+
+priv fn sec_cookie(res: http.TestRes) -> str {
+    extract_cookie_from_headers(res, SESSION_COOKIE_NAME)
+}
+
+priv fn sec_body(res: http.TestRes) -> str {
+    resp_body_str(res)
+}
+
+test "admin and scim routes enforce 401 and 403 matrix" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let client = neotales.web.TestClient.new()?
+
+        // Unauthenticated requests to admin & SCIM routes -> 401
+        assert client.call(http.TestReq.get("/admin/dashboard")).status == 401u16
+        assert client.call(http.TestReq.get("/admin/users")).status == 401u16
+        assert client.call(http.TestReq.get("/admin/rbac/roles")).status == 401u16
+        assert client.call(http.TestReq.get("/org/portal/policy")).status == 401u16
+        assert client.call(http.TestReq.get("/admin/saml/sps")).status == 401u16
+        assert client.call(http.TestReq.get("/scim/v2/Users")).status == 401u16
+        assert client.call(http.TestReq.post("/scim/v2/Users").body_json("{\"userName\":\"x@y.com\"}")).status == 401u16
+        assert client.call(http.TestReq.get("/scim/v2/Groups")).status == 401u16
+
+        // Non-admin authenticated user -> 403 on all admin routes
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"member@example.com\",\"password\":\"MemberPass-1234!\"}"))
+        assert su.status == 201u16
+        let c = sec_cookie(su)
+        assert client.call(http.TestReq.get("/admin/dashboard").header("Cookie", "${SESSION_COOKIE_NAME}=${c}")).status == 403u16
+        assert client.call(http.TestReq.get("/admin/users").header("Cookie", "${SESSION_COOKIE_NAME}=${c}")).status == 403u16
+        assert client.call(http.TestReq.get("/admin/rbac/roles").header("Cookie", "${SESSION_COOKIE_NAME}=${c}")).status == 403u16
+        assert client.call(http.TestReq.get("/admin/mail/providers").header("Cookie", "${SESSION_COOKIE_NAME}=${c}")).status == 403u16
+        assert client.call(http.TestReq.get("/admin/proxy/apps").header("Cookie", "${SESSION_COOKIE_NAME}=${c}")).status == 403u16
+        assert client.call(http.TestReq.get("/org/portal/idps").header("Cookie", "${SESSION_COOKIE_NAME}=${c}")).status == 403u16
+        assert client.call(http.TestReq.get("/admin/bot-policy").header("Cookie", "${SESSION_COOKIE_NAME}=${c}")).status == 403u16
+    }
+}
+
+test "forward-auth blocks path traversal, app override header, enforces host RBAC, and redirects browsers" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.forward_auth_skip_paths = ["/public"]
+    cfg.forward_auth_login_url = .Some("https://auth.example.com/login")
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let tid = ensure_default_tenant(cfg.clone(), 1_700_000_000u64)?
+        let _ = vaelspire.core.create_proxy_app(tid, "ops", "Ops Portal", "ops.example.com", "https://ops.internal", "ops_role", "", false, true, 1_700_000_000u64)?
+        let client = neotales.web.TestClient.new()?
+
+        // Legitimate skip path allowed unauthenticated
+        let skip_ok = client.call(http.TestReq.get("/forward-auth").header("X-Forwarded-Uri", "/public/logo.png"))
+        assert skip_ok.status == 200u16
+
+        // Path traversal out of skip path MUST NOT bypass auth
+        let trav = client.call(http.TestReq.get("/forward-auth").header("X-Forwarded-Uri", "/public/../admin/secret"))
+        assert trav.status == 401u16
+        let trav_enc = client.call(http.TestReq.get("/forward-auth").header("X-Forwarded-Uri", "/public/%2e%2e/admin"))
+        assert trav_enc.status == 401u16
+
+        // Untrusted app override header blocked (403)
+        let ov = client.call(http.TestReq.get("/forward-auth").header("X-Vaelspire-App-Id", "spoofed-app"))
+        assert ov.status == 403u16
+
+        // Browser Accept: text/html redirects to forward_auth_login_url
+        let br = client.call(http.TestReq.get("/forward-auth").header("Accept", "text/html").header("X-Forwarded-Uri", "/private"))
+        assert br.status == 302u16 || br.status == 303u16 || br.status == 307u16
+
+        // Authenticated user without required_role for ops.example.com -> 403
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"bob@example.com\",\"password\":\"BobPass-1234!\"}"))
+        assert su.status == 201u16
+        let c = sec_cookie(su)
+        let denied = client.call(http.TestReq.get("/forward-auth").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").header("X-Forwarded-Host", "ops.example.com"))
+        assert denied.status == 403u16
+    }
+}
+
+test "csrf origin check blocks cross-origin cookie mutations and auth rate limiter returns 429" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.allowed_origins = ["https://auth.example.com"]
+    cfg.rate_limit_enabled = true
+    cfg.rate_limit_auth_per_min = 3u32
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let client = neotales.web.TestClient.new()?
+
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"csrf@example.com\",\"password\":\"CsrfPass-1234!\"}"))
+        assert su.status == 201u16
+        let c = sec_cookie(su)
+
+        // Cross-origin cookie-authenticated DELETE /user -> 403
+        let evil = client.call(http.TestReq.delete("/user").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").header("Origin", "https://evil.attacker.com"))
+        assert evil.status == 403u16
+
+        // Rate limit on sign-in: 3 allowed, 4th returns 429 with Retry-After
+        let _ = client.call(http.TestReq.post("/sign-in").body_json("{\"email\":\"csrf@example.com\",\"password\":\"wrong1\"}"))
+        let _ = client.call(http.TestReq.post("/sign-in").body_json("{\"email\":\"csrf@example.com\",\"password\":\"wrong2\"}"))
+        let _ = client.call(http.TestReq.post("/sign-in").body_json("{\"email\":\"csrf@example.com\",\"password\":\"wrong3\"}"))
+        let limited = client.call(http.TestReq.post("/sign-in").body_json("{\"email\":\"csrf@example.com\",\"password\":\"wrong4\"}"))
+        assert limited.status == 429u16
+        assert limited.header("Retry-After") is .Some(_)
+    }
+}
+
+test "dynamic header and host tenant resolution enforces strict multi-tenant isolation" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let eng = build_auth_engine(cfg.clone())
+        let t_acme = eng.create_tenant("acme", 1_700_000_000u64)?
+        let t_beta = eng.create_tenant("beta", 1_700_000_000u64)?
+        let client = neotales.web.TestClient.new()?
+
+        // Host subdomain resolution -> acme
+        let disc_host = client.call(http.TestReq.get("/.well-known/vaelspire").header("Host", "acme.auth.example.com"))
+        assert disc_host.status == 200u16
+        assert sec_body(disc_host).contains(t_acme.id.clone())
+
+        // Explicit X-Tenant-Id header resolution -> beta
+        let disc_hdr = client.call(http.TestReq.get("/.well-known/vaelspire").header("X-Tenant-Id", "beta"))
+        assert disc_hdr.status == 200u16
+        assert sec_body(disc_hdr).contains(t_beta.id.clone())
+
+        // Sign up user in acme; beta admin cannot see acme's user
+        let su_acme = client.call(http.TestReq.post("/sign-up").header("X-Tenant-Id", "acme").body_json("{\"email\":\"alice@acme.io\",\"password\":\"AcmePass-1234!\"}"))
+        assert su_acme.status == 201u16
+        let su_beta = client.call(http.TestReq.post("/sign-up").header("X-Tenant-Id", "beta").body_json("{\"email\":\"admin@beta.io\",\"password\":\"BetaPass-1234!\"}"))
+        assert su_beta.status == 201u16
+        let beta_users = vaelspire.core.list_tenant_users(t_beta.id.clone(), 10u64, 0u64)?
+        let beta_uid = beta_users[0u64].id.clone()
+        let role = vaelspire.core.create_role(t_beta.id.clone(), "", "admin", "Admin", false, 1_700_000_000u64)?
+        vaelspire.core.assign_role_to_user(t_beta.id, beta_uid, role.id, 1_700_000_000u64)?
+
+        let beta_c = sec_cookie(su_beta)
+        let list_beta = client.call(http.TestReq.get("/admin/users").header("Cookie", "${SESSION_COOKIE_NAME}=${beta_c}"))
+        assert list_beta.status == 200u16
+        assert !sec_body(list_beta).contains("alice@acme.io")
+    }
+}

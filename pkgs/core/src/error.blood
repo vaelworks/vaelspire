@@ -8,6 +8,7 @@ pub enum CoreError {
     Conflict(str)
     InvalidInput(str)
     Forbidden(str)
+    Unauthorized(str)
     Crypto(str)
     Ssrf(str)
     External(str)
@@ -21,6 +22,7 @@ pub fn CoreError.message(e: CoreError) -> str {
         .Conflict(m) => m.clone(),
         .InvalidInput(m) => m.clone(),
         .Forbidden(m) => m.clone(),
+        .Unauthorized(m) => m.clone(),
         .Crypto(m) => m.clone(),
         .Ssrf(m) => m.clone(),
         .External(m) => m.clone(),
@@ -30,6 +32,7 @@ pub fn CoreError.message(e: CoreError) -> str {
 pub fn CoreError.status_code(e: CoreError) -> u16 {
     match e {
         .InvalidInput(_) | .Config(_) | .Ssrf(_) => 400u16,
+        .Unauthorized(_) => 401u16,
         .Forbidden(_) => 403u16,
         .NotFound(_) => 404u16,
         .Conflict(_) => 409u16,

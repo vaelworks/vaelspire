@@ -270,7 +270,11 @@ pub struct VaelspireConfig {
     pub enable_org_portal: bool = true
     pub enable_proxy_apps: bool = true
     pub enable_bots: bool = true
+    pub enable_passkeys: bool = false
     pub enable_dcr: bool = false
+    pub forward_auth_skip_paths: Vec<str> = []
+    pub allowed_origins: Vec<str> = []
+    pub allow_private_outbound: bool = false
     pub dcr_initial_access_token: Option<str> = .None
     pub dcr_client_ttl_secs: u64 = 86_400u64
     pub require_dpop_nonce: bool = false

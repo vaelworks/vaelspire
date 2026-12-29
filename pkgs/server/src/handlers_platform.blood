@@ -57,6 +57,16 @@ pub fn handle_platform_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vael
         std.json.push_str(mut out, SESSION_COOKIE_NAME)
         out.push_str(",\"csrf\":")
         std.json.push_str(mut out, CSRF_COOKIE_NAME)
+        out.push_str(",\"features\":{\"oidc\":")
+        out.push_str(if cfg.enable_oidc { "true" } else { "false" })
+        out.push_str(",\"saml\":")
+        out.push_str(if cfg.enable_saml { "true" } else { "false" })
+        out.push_str(",\"scim\":")
+        out.push_str(if cfg.enable_scim { "true" } else { "false" })
+        out.push_str(",\"passkeys\":")
+        out.push_str(if cfg.enable_passkeys { "true" } else { "false" })
+        out.push_str(",\"bots\":")
+        out.push_str(if cfg.enable_bots { "true" } else { "false" })
         out.push_str("},\"prefixes\":{\"auth\":")
         std.json.push_str(mut out, vaelspire.core.normalize_prefix(cfg.routes.auth_prefix.clone()))
         out.push_str(",\"api\":")
@@ -70,9 +80,37 @@ pub fn handle_platform_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vael
     }
 
     if rid == RT_FORWARD_AUTH || rid == RT_FORWARD_AUTH_POST {
+        // Normalize X-Forwarded-Uri to block path traversal bypasses (e.g. /public/../admin)
+        let raw_uri = ctx.header("x-forwarded-uri") ?? "/"
+        let norm_uri = vaelspire.core.normalize_http_path(raw_uri.clone())
+        // Check skip paths only against the normalized path
+        for skip in cfg.forward_auth_skip_paths.view_of() {
+            let norm_skip = vaelspire.core.normalize_http_path(skip.clone())
+            if norm_uri == norm_skip || norm_uri.starts_with("${norm_skip}/") {
+                return neotales.web.Reply.text(200u16, "skipped").into_response()
+            }
+        }
+        // Reject untrusted client attempts to override app_id via query/header
+        if ctx.header("x-vaelspire-app-id") is .Some(ov) && !ov.trim().is_empty() {
+            return json_err(403u16, "app override header not permitted")
+        }
         let princ = resolve_principal(ctx.clone(), cfg.clone(), now)
         match princ {
             .Some(p) => {
+                // Enforce ProxyApp RBAC if X-Forwarded-Host matches a registered proxy app
+                if ctx.header("x-forwarded-host") is .Some(fhost) && !fhost.trim().is_empty() {
+                    let colon = try { fhost.find(":")? } catch { _ => fhost.len() }
+                    let host_only = "${fhost[0u64..colon]}"
+                    let app_opt = try { vaelspire.core.find_proxy_app_by_host(p.tenant_id.clone(), host_only)? } catch { _ => .None }
+                    if app_opt is .Some(app) {
+                        if !app.required_role.is_empty() && !p.roles.contains(app.required_role.clone()) && !p.is_admin() {
+                            return json_err(403u16, "required role missing for host")
+                        }
+                        if !app.required_permission.is_empty() && !p.permissions.contains(app.required_permission.clone()) && !p.is_admin() {
+                            return json_err(403u16, "required permission missing for host")
+                        }
+                    }
+                }
                 let roles_csv = std.text.join(p.roles.clone(), ",")
                 let reply = neotales.web.Reply.text(200u16, "ok")
                     .with_added_header("X-Vaelspire-User", p.user_id)
@@ -85,9 +123,8 @@ pub fn handle_platform_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vael
                 if cfg.forward_auth_login_url is .Some(login_url) && !login_url.is_empty() {
                     let accept = ctx.header("accept") ?? ""
                     if accept.contains("text/html") {
-                        let fwd_uri = ctx.header("x-forwarded-uri") ?? "/"
                         let sep: str = if login_url.contains("?") { "&" } else { "?" }
-                        let reply = neotales.web.Reply.redirect("${login_url}${sep}next=${fwd_uri}")
+                        let reply = neotales.web.Reply.redirect("${login_url}${sep}next=${norm_uri}")
                         return reply.into_response()
                     }
                 }
@@ -98,7 +135,15 @@ pub fn handle_platform_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vael
 
     if rid == RT_REDIRECT_CHECK {
         let next = ctx.query("next") ?? ""
-        let safe = vaelspire.core.is_safe_relative_redirect(next)
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { _ => cfg.default_tenant.clone() }
+        let allowed_hosts: Vec<str> = []
+        let apps = try { vaelspire.core.list_proxy_apps(tid)? } catch { _ => [] }
+        for a in apps.view_of() {
+            if !a.external_host.is_empty() {
+                allowed_hosts.push(a.external_host.clone())
+            }
+        }
+        let safe = vaelspire.core.validate_return_url(next, allowed_hosts)
         return json_ok(200u16, if safe { "{\"allowed\":true}" } else { "{\"allowed\":false}" })
     }
 
@@ -779,7 +824,11 @@ pub fn handle_platform_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vael
             .Some(t) => t,
             .None => return json_err(401u16, "valid SCIM bearer token required"),
         }
-        let body_json = try { vaelspire.protocols.scim_list_users_json(tid, .None)? } catch { e => return core_err_resp(e) }
+        let filter_user: Option<str> = match ctx.query("filter") {
+            .Some(f) => vaelspire.protocols.scim_parse_username_filter(f),
+            .None => Option.None,
+        }
+        let body_json = try { vaelspire.protocols.scim_list_users_json(tid, filter_user)? } catch { e => return core_err_resp(e) }
         return json_ok(200u16, body_json)
     }
 
@@ -863,5 +912,5 @@ pub fn handle_platform_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vael
         return neotales.web.Reply.redirect(target).into_response()
     }
 
-    neotales.web.unmatched_ctx_response(ctx)
+    handle_platform_ext_route(mut ctx, cfg, now, body)
 }

@@ -23,6 +23,8 @@ priv fn body_str(res: http.TestRes) -> str {
 
 priv fn run_e2e() -> () needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { vaelspire.core.CoreError, neotales.auth.AuthError, neotales.db.DbError, http.RouteConflict } {
     let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.enable_passkeys = true
+    cfg.forward_auth_skip_paths = ["/public"]
     cfg.forward_auth_login_url = .Some("https://auth.example.com/ui/login")
     let wcfg = vaelspire.server.build_web_config(cfg.clone())
 
@@ -47,7 +49,7 @@ priv fn run_e2e() -> () needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, st
         let client = neotales.web.TestClient.new()?
 
         // 1. Health, Ready, Metrics, Discovery, UI Config
-        write_line("vaelspire-e2e: [1/3] health, ready, discovery, metrics")
+        write_line("vaelspire-e2e: [1/4] health, ready, discovery, metrics")
         let hz = client.call(http.TestReq.get("/healthz"))
         if hz.status != 200u16 { fail vaelspire.core.CoreError.External("healthz failed") }
         let rdy = client.call(http.TestReq.get("/ready"))
@@ -58,7 +60,7 @@ priv fn run_e2e() -> () needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, st
         if met.status != 200u16 || !body_str(met).contains("vaelspire_requests_total") { fail vaelspire.core.CoreError.External("metrics failed") }
 
         // 2. Auth sign-up, session, forward-auth, API key, profile, GDPR export
-        write_line("vaelspire-e2e: [2/3] auth, forward-auth, api-keys, gdpr")
+        write_line("vaelspire-e2e: [2/4] auth, forward-auth, api-keys, gdpr")
         let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"ada@vaelspire.local\",\"password\":\"CorrectHorseBattery1!\"}"))
         if su.status != 201u16 { fail vaelspire.core.CoreError.External("sign-up failed") }
         let user_cookie = extract_cookie(su, vaelspire.server.SESSION_COOKIE_NAME)
@@ -81,7 +83,7 @@ priv fn run_e2e() -> () needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, st
         }
 
         // 3. Admin sign-in, branding, OIDC device flow, SCIM, SAML
-        write_line("vaelspire-e2e: [3/3] admin, oidc device flow, scim, saml")
+        write_line("vaelspire-e2e: [3/4] admin, oidc device flow, scim, saml")
         let asi = client.call(http.TestReq.post("/sign-in").body_json("{\"email\":\"admin@vaelspire.local\",\"password\":\"AdminSecret123!\"}"))
         if asi.status != 200u16 { fail vaelspire.core.CoreError.External("admin sign-in failed") }
         let admin_cookie = extract_cookie(asi, vaelspire.server.SESSION_COOKIE_NAME)
@@ -114,6 +116,21 @@ priv fn run_e2e() -> () needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, st
         let scim_users = client.call(http.TestReq.get("/scim/v2/Users").header("Authorization", "Bearer ${scim_tok}"))
         if scim_users.status != 200u16 || !body_str(scim_users).contains("ada@vaelspire.local") {
             fail vaelspire.core.CoreError.External("scim users failed")
+        }
+
+        // 4. Passkeys, Outpost, forward-auth traversal defense, embedded UI
+        write_line("vaelspire-e2e: [4/4] passkeys, outpost, security regressions, embedded ui")
+        let pk_b = client.call(http.TestReq.post("/passkeys/register/begin").header("Cookie", "${vaelspire.server.SESSION_COOKIE_NAME}=${admin_cookie}"))
+        if pk_b.status != 200u16 { fail vaelspire.core.CoreError.External("passkeys register begin failed") }
+        let pk_cid = vaelspire.server.json_str_or(body_str(pk_b), "challenge_id", "")
+        let pk_f = client.call(http.TestReq.post("/passkeys/register/finish").header("Cookie", "${vaelspire.server.SESSION_COOKIE_NAME}=${admin_cookie}").body_json("{\"challenge_id\":\"${pk_cid}\",\"credential_id\":\"e2e-cred-1\",\"public_key_b64\":\"cHVi\",\"name\":\"E2EKey\"}"))
+        if pk_f.status != 201u16 { fail vaelspire.core.CoreError.External("passkeys register finish failed") }
+
+        let trav = client.call(http.TestReq.get("/forward-auth").header("X-Forwarded-Uri", "/public/../admin"))
+        if trav.status != 401u16 { fail vaelspire.core.CoreError.External("forward-auth traversal defense failed") }
+        let ui = client.call(http.TestReq.get("/ui/"))
+        if ui.status != 200u16 || !body_str(ui).contains("obsidian-forge") {
+            fail vaelspire.core.CoreError.External("embedded ui failed")
         }
 
         write_line("vaelspire-e2e: ALL CHECKS PASSED")

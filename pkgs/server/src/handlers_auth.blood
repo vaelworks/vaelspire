@@ -11,6 +11,9 @@ pub fn handle_auth_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vaelspir
         if email.trim().is_empty() || password.is_empty() {
             return json_err(400u16, "email and password are required")
         }
+        if enforce_rate_limit("auth:signup:${vaelspire.core.ascii_lower(email.trim())}", cfg.rate_limit_auth_per_min, cfg.clone(), now) is .Some(r) {
+            return r
+        }
         let tenant_id = try {
             let explicit = json_str_or(body.clone(), "tenant_id", "")
             if !explicit.is_empty() { explicit } else { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? }
@@ -61,6 +64,9 @@ pub fn handle_auth_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vaelspir
         let password = json_str_or(body.clone(), "password", "")
         if email.trim().is_empty() || password.is_empty() {
             return json_err(400u16, "email and password are required")
+        }
+        if enforce_rate_limit("auth:signin:${vaelspire.core.ascii_lower(email.trim())}", cfg.rate_limit_auth_per_min, cfg.clone(), now) is .Some(r) {
+            return r
         }
         let tenant_id = try {
             let explicit = json_str_or(body.clone(), "tenant_id", "")
@@ -418,7 +424,103 @@ pub fn handle_auth_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vaelspir
             .Some(v) => v,
             .None => return json_err(401u16, "authentication required"),
         }
+        if enforce_csrf_if_cookie(ctx.clone(), p.clone(), cfg.clone()) is .Some(r) { return r }
         try { vaelspire.core.soft_delete_user(p.tenant_id, p.user_id, now)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_PASSKEY_REG_BEGIN {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let rp_id = cfg.rp_id.clone() ?? "localhost"
+        let ch = try { vaelspire.protocols.begin_passkey_ceremony(p.tenant_id, p.user_id, "register", rp_id, 300u64, now)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"challenge_id\":")
+        std.json.push_str(mut out, ch.challenge_id)
+        out.push_str(",\"challenge\":")
+        std.json.push_str(mut out, ch.challenge_b64)
+        out.push_str(",\"rp\":{\"id\":")
+        std.json.push_str(mut out, ch.rp_id)
+        out.push_str(",\"name\":\"Vaelspire\"},\"expires_at\":")
+        out.push_u64(ch.expires_at)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_PASSKEY_REG_FINISH {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let cid = json_str_or(body.clone(), "challenge_id", "")
+        let _ = try { vaelspire.protocols.consume_passkey_challenge(p.tenant_id.clone(), cid, "register", now)? } catch { e => return core_err_resp(e) }
+        let cred_id = json_str_or(body.clone(), "credential_id", "")
+        let pub_b64 = json_str_or(body.clone(), "public_key_b64", "")
+        let name = json_str_or(body, "name", "Passkey")
+        let rec = try { vaelspire.protocols.register_passkey_credential(p.tenant_id, p.user_id, cred_id, pub_b64, name, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, "{\"id\":\"${rec.id}\",\"credential_id\":\"${rec.credential_id}\",\"name\":\"${rec.name}\"}")
+    }
+
+    if rid == RT_PASSKEY_LOGIN_BEGIN {
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let rp_id = cfg.rp_id.clone() ?? "localhost"
+        let ch = try { vaelspire.protocols.begin_passkey_ceremony(tid, "", "login", rp_id, 300u64, now)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"challenge_id\":")
+        std.json.push_str(mut out, ch.challenge_id)
+        out.push_str(",\"challenge\":")
+        std.json.push_str(mut out, ch.challenge_b64)
+        out.push_str(",\"rpId\":")
+        std.json.push_str(mut out, ch.rp_id)
+        out.push_str(",\"expires_at\":")
+        out.push_u64(ch.expires_at)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_PASSKEY_LOGIN_FINISH {
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let cid = json_str_or(body.clone(), "challenge_id", "")
+        let _ = try { vaelspire.protocols.consume_passkey_challenge(tid.clone(), cid, "login", now)? } catch { e => return core_err_resp(e) }
+        let cred_id = json_str_or(body, "credential_id", "")
+        let rec = try { vaelspire.protocols.lookup_passkey_by_credential_id(tid, cred_id, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"authenticated\":true,\"user_id\":\"${rec.user_id}\",\"credential_id\":\"${rec.credential_id}\",\"sign_count\":${rec.sign_count}}")
+    }
+
+    if rid == RT_PASSKEYS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let creds = try { vaelspire.protocols.list_user_passkeys(p.tenant_id, p.user_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"passkeys\":[")
+        let i = 0u64
+        while i < creds.len() {
+            if i > 0u64 { out.push_str(",") }
+            let c = creds[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, c.id)
+            out.push_str(",\"credential_id\":")
+            std.json.push_str(mut out, c.credential_id)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, c.name)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_PASSKEYS_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let pid = ctx.param_named("id") ?? ""
+        try { vaelspire.protocols.delete_user_passkey(p.tenant_id, p.user_id, pid)? } catch { e => return core_err_resp(e) }
         return neotales.web.Reply.text(204u16, "").into_response()
     }
 

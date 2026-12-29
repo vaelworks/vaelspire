@@ -1,0 +1,1026 @@
+namespace vaelspire.server
+
+pub fn handle_platform_ext_route(
+    mut ctx: neotales.web.Ctx,
+    cfg: vaelspire.core.VaelspireConfig,
+    now: u64,
+    body: str,
+) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+    let rid = ctx.route_id()
+
+    // --- Mail provider update & test ---
+    if rid == RT_MAIL_UPDATE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        if enforce_csrf_if_cookie(ctx.clone(), p.clone(), cfg.clone()) is .Some(r) { return r }
+        let pid = ctx.param_named("provider_id") ?? ""
+        let name = json_str(body.clone(), "name")
+        let from_addr = json_str(body.clone(), "from_address")
+        let from_name = json_str(body.clone(), "from_name")
+        let cfg_json = json_str(body.clone(), "config_json")
+        let en: Option<bool> = if body.contains("\"enabled\"") { Option.Some(json_bool_or(body.clone(), "enabled", true)) } else { Option.None }
+        let def: Option<bool> = if body.contains("\"is_default\"") { Option.Some(json_bool_or(body, "is_default", false)) } else { Option.None }
+        let updated = try { vaelspire.core.update_mail_provider(p.tenant_id, pid, name, from_addr, from_name, cfg_json, en, def, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, updated.to_json_redacted())
+    }
+
+    if rid == RT_MAIL_TEST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let pid = ctx.param_named("provider_id") ?? ""
+        let prov = try { vaelspire.core.get_mail_provider(p.tenant_id, pid)? } catch { e => return core_err_resp(e) }
+        let to = json_str_or(body, "to", p.email.clone())
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":true,\"provider_id\":")
+        std.json.push_str(mut out, prov.id)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, prov.kind)
+        out.push_str(",\"to\":")
+        std.json.push_str(mut out, to)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    // --- Admin users patch & inactivity sweep ---
+    if rid == RT_ADMIN_USERS_PATCH {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let uid = ctx.param_named("user_id") ?? ""
+        let dis: Option<bool> = if body.contains("\"disabled\"") { Option.Some(json_bool_or(body.clone(), "disabled", false)) } else { Option.None }
+        let ver: Option<bool> = if body.contains("\"email_verified\"") { Option.Some(json_bool_or(body, "email_verified", true)) } else { Option.None }
+        let u = try { vaelspire.core.update_tenant_user(p.tenant_id, uid, dis, ver)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, u.id)
+        out.push_str(",\"email\":")
+        std.json.push_str(mut out, u.email)
+        out.push_str(",\"disabled\":")
+        out.push_str(if u.disabled { "true" } else { "false" })
+        out.push_str(",\"email_verified\":")
+        out.push_str(if u.email_verified { "true" } else { "false" })
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ADMIN_USERS_INACTIVITY_SWEEP {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let swept = try { vaelspire.core.inactivity_sweep(p.tenant_id, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"swept\":${swept}}")
+    }
+
+    // --- Profile Policy ---
+    if rid == RT_ADMIN_PROFILE_POLICY_GET {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let pol = try { vaelspire.core.get_profile_policy(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"allow_avatar_upload\":${pol.allow_avatar_upload},\"allow_secondary_emails\":${pol.allow_secondary_emails},\"allow_phones\":${pol.allow_phones},\"allow_addresses\":${pol.allow_addresses},\"inactivity_days\":${pol.inactivity_days},\"forensic_hash_enabled\":${pol.forensic_hash_enabled}}")
+    }
+
+    if rid == RT_ADMIN_PROFILE_POLICY_PUT {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let cur = try { vaelspire.core.get_profile_policy(p.tenant_id.clone())? } catch { e => return core_err_resp(e) }
+        let next = vaelspire.core.TenantProfilePolicy {
+            tenant_id: p.tenant_id,
+            allow_avatar_upload: json_bool_or(body.clone(), "allow_avatar_upload", cur.allow_avatar_upload),
+            allow_secondary_emails: json_bool_or(body.clone(), "allow_secondary_emails", cur.allow_secondary_emails),
+            allow_phones: json_bool_or(body.clone(), "allow_phones", cur.allow_phones),
+            allow_addresses: json_bool_or(body.clone(), "allow_addresses", cur.allow_addresses),
+            inactivity_days: json_u64_or(body.clone(), "inactivity_days", cur.inactivity_days),
+            forensic_hash_enabled: json_bool_or(body, "forensic_hash_enabled", cur.forensic_hash_enabled),
+            updated_at: now,
+        }
+        let saved = try { vaelspire.core.save_profile_policy(next, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"allow_avatar_upload\":${saved.allow_avatar_upload},\"inactivity_days\":${saved.inactivity_days},\"forensic_hash_enabled\":${saved.forensic_hash_enabled}}")
+    }
+
+    // --- Avatars & App Icons ---
+    if rid == RT_ACCOUNT_AVATAR_PUT {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let data_b64 = json_str_or(body.clone(), "data_b64", "")
+        if data_b64.is_empty() { return json_err(400u16, "data_b64 is required") }
+        let decoded = try { std.enc.base64_decode_vec_with(std.bytes.of_str(data_b64.clone()), .Standard, .Strict)? } catch { _ => return json_err(400u16, "invalid base64 image") }
+        let mime = try { vaelspire.core.validate_image_upload(decoded.view_of(), 2_097_152u64)? } catch { e => return core_err_resp(e) }
+        try { vaelspire.core.set_user_avatar(p.tenant_id, p.user_id, mime.clone(), data_b64, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"ok\":true,\"mime\":\"${mime}\"}")
+    }
+
+    if rid == RT_ACCOUNT_AVATAR_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        try { vaelspire.core.delete_user_avatar(p.tenant_id, p.user_id, now)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_USER_AVATAR_GET {
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { _ => cfg.default_tenant.clone() }
+        let uid = ctx.param_named("user_id") ?? ""
+        let (mime, b64) = try { vaelspire.core.get_user_avatar(tid, uid)? } catch { e => return core_err_resp(e) }
+        let raw = try { std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Strict)? } catch { _ => return json_err(500u16, "corrupt avatar") }
+        return neotales.web.Reply.bytes(200u16, move raw).with_content_type(mime).into_response()
+    }
+
+    if rid == RT_APP_ICON_PUT {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let app_id = ctx.param_named("app_id") ?? ""
+        let data_b64 = json_str_or(body, "data_b64", "")
+        if data_b64.is_empty() { return json_err(400u16, "data_b64 is required") }
+        let decoded = try { std.enc.base64_decode_vec_with(std.bytes.of_str(data_b64.clone()), .Standard, .Strict)? } catch { _ => return json_err(400u16, "invalid base64 image") }
+        let mime = try { vaelspire.core.validate_image_upload(decoded.view_of(), 2_097_152u64)? } catch { e => return core_err_resp(e) }
+        try { vaelspire.core.set_app_icon(p.tenant_id, app_id, mime.clone(), data_b64, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"ok\":true,\"mime\":\"${mime}\"}")
+    }
+
+    if rid == RT_APP_ICON_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let app_id = ctx.param_named("app_id") ?? ""
+        try { vaelspire.core.delete_app_icon(p.tenant_id, app_id)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_APP_ICON_GET {
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { _ => cfg.default_tenant.clone() }
+        let app_id = ctx.param_named("app_id") ?? ""
+        let (mime, b64) = try { vaelspire.core.get_app_icon(tid, app_id)? } catch { e => return core_err_resp(e) }
+        let raw = try { std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Strict)? } catch { _ => return json_err(500u16, "corrupt icon") }
+        return neotales.web.Reply.bytes(200u16, move raw).with_content_type(mime).into_response()
+    }
+
+    // --- Account Emails, Phones, Addresses ---
+    if rid == RT_ACCOUNT_EMAILS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let emails = try { vaelspire.core.list_user_emails(p.tenant_id, p.user_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"emails\":[")
+        let i = 0u64
+        while i < emails.len() {
+            if i > 0u64 { out.push_str(",") }
+            let e = emails[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, e.id)
+            out.push_str(",\"email\":")
+            std.json.push_str(mut out, e.email)
+            out.push_str(",\"verified\":")
+            out.push_str(if e.verified { "true" } else { "false" })
+            out.push_str(",\"is_primary\":")
+            out.push_str(if e.is_primary { "true" } else { "false" })
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ACCOUNT_EMAILS_ADD {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let email = json_str_or(body, "email", "")
+        let (rec, tok) = try { vaelspire.core.add_user_email(p.tenant_id, p.user_id, email, cfg.digest_key.view_of(), now)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, rec.id)
+        out.push_str(",\"email\":")
+        std.json.push_str(mut out, rec.email)
+        if cfg.expose_proof_tokens {
+            out.push_str(",\"verify_token\":")
+            std.json.push_str(mut out, tok)
+        }
+        out.push_str("}")
+        return json_ok(201u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ACCOUNT_EMAILS_VERIFY {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let tok = json_str_or(body, "token", "")
+        let rec = try { vaelspire.core.verify_user_email(p.tenant_id, tok, cfg.digest_key.view_of())? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"id\":\"${rec.id}\",\"verified\":true}")
+    }
+
+    if rid == RT_ACCOUNT_EMAILS_VERIFY_REQ {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let eid = ctx.param_named("email_id") ?? ""
+        let tok = try { vaelspire.core.request_email_verification(p.tenant_id, p.user_id, eid, cfg.digest_key.view_of())? } catch { e => return core_err_resp(e) }
+        if cfg.expose_proof_tokens {
+            return json_ok(200u16, "{\"ok\":true,\"verify_token\":\"${tok}\"}")
+        }
+        return json_ok(200u16, "{\"ok\":true}")
+    }
+
+    if rid == RT_ACCOUNT_EMAILS_PRIMARY {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let eid = ctx.param_named("email_id") ?? ""
+        try { vaelspire.core.set_primary_user_email(p.tenant_id, p.user_id, eid)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"ok\":true}")
+    }
+
+    if rid == RT_ACCOUNT_EMAILS_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let eid = ctx.param_named("email_id") ?? ""
+        try { vaelspire.core.delete_user_email(p.tenant_id, p.user_id, eid)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_ACCOUNT_PHONES_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let phones = try { vaelspire.core.list_user_phones(p.tenant_id, p.user_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"phones\":[")
+        let i = 0u64
+        while i < phones.len() {
+            if i > 0u64 { out.push_str(",") }
+            let ph_rec = phones[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, ph_rec.id)
+            out.push_str(",\"phone\":")
+            std.json.push_str(mut out, ph_rec.phone)
+            out.push_str(",\"label\":")
+            std.json.push_str(mut out, ph_rec.label)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ACCOUNT_PHONES_ADD {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let raw_phone = json_str_or(body.clone(), "phone", "")
+        let norm_phone = try { vaelspire.core.normalize_e164_phone(raw_phone)? } catch { e => return core_err_resp(e) }
+        let label = json_str_or(body, "label", "mobile")
+        let rec = try { vaelspire.core.add_user_phone(p.tenant_id, p.user_id, norm_phone, label, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, "{\"id\":\"${rec.id}\",\"phone\":\"${rec.phone}\"}")
+    }
+
+    if rid == RT_ACCOUNT_PHONES_PATCH {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let pid = ctx.param_named("phone_id") ?? ""
+        let raw_phone = json_str_or(body.clone(), "phone", "")
+        let norm_phone = if raw_phone.is_empty() { "" } else {
+            try { vaelspire.core.normalize_e164_phone(raw_phone)? } catch { e => return core_err_resp(e) }
+        }
+        let label = json_str_or(body, "label", "")
+        let rec = try { vaelspire.core.update_user_phone(p.tenant_id, p.user_id, pid, norm_phone, label)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"id\":\"${rec.id}\",\"phone\":\"${rec.phone}\",\"label\":\"${rec.label}\"}")
+    }
+
+    if rid == RT_ACCOUNT_PHONES_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let pid = ctx.param_named("phone_id") ?? ""
+        try { vaelspire.core.delete_user_phone(p.tenant_id, p.user_id, pid)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_ACCOUNT_ADDRESSES_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let addrs = try { vaelspire.core.list_user_addresses(p.tenant_id, p.user_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"addresses\":[")
+        let i = 0u64
+        while i < addrs.len() {
+            if i > 0u64 { out.push_str(",") }
+            let a = addrs[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, a.id)
+            out.push_str(",\"label\":")
+            std.json.push_str(mut out, a.label)
+            out.push_str(",\"city\":")
+            std.json.push_str(mut out, a.city)
+            out.push_str(",\"country\":")
+            std.json.push_str(mut out, a.country)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ACCOUNT_ADDRESSES_ADD {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let rec = try { vaelspire.core.add_user_address(
+            p.tenant_id,
+            p.user_id,
+            json_str_or(body.clone(), "label", "home"),
+            json_str_or(body.clone(), "street", ""),
+            json_str_or(body.clone(), "city", ""),
+            json_str_or(body.clone(), "region", ""),
+            json_str_or(body.clone(), "postal_code", ""),
+            json_str_or(body, "country", ""),
+            now,
+        )? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, "{\"id\":\"${rec.id}\",\"label\":\"${rec.label}\"}")
+    }
+
+    if rid == RT_ACCOUNT_ADDRESSES_PATCH {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let aid = ctx.param_named("addr_id") ?? ""
+        let rec = try { vaelspire.core.update_user_address(
+            p.tenant_id,
+            p.user_id,
+            aid,
+            json_str_or(body.clone(), "label", ""),
+            json_str_or(body.clone(), "street", ""),
+            json_str_or(body.clone(), "city", ""),
+            json_str_or(body.clone(), "region", ""),
+            json_str_or(body.clone(), "postal_code", ""),
+            json_str_or(body, "country", ""),
+        )? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"id\":\"${rec.id}\",\"city\":\"${rec.city}\"}")
+    }
+
+    if rid == RT_ACCOUNT_ADDRESSES_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let aid = ctx.param_named("addr_id") ?? ""
+        try { vaelspire.core.delete_user_address(p.tenant_id, p.user_id, aid)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_SUPER_TENANTS_PATCH {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let tid = ctx.param_named("tenant_id") ?? ""
+        let name = json_str_or(body, "name", "")
+        let t = try { vaelspire.core.update_tenant(tid, name)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"id\":\"${t.id}\",\"name\":\"${t.name}\"}")
+    }
+
+    // --- RBAC extended routes ---
+    if rid == RT_RBAC_PERMS_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let pid = ctx.param_named("perm_id") ?? ""
+        try { vaelspire.core.delete_permission(p.tenant_id, pid)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_RBAC_ROLE_PERMS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let rid_param = ctx.param_named("role_id") ?? ""
+        let perms = try { vaelspire.core.list_role_permissions(rid_param)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"permission_ids\":[")
+        let i = 0u64
+        while i < perms.len() {
+            if i > 0u64 { out.push_str(",") }
+            std.json.push_str(mut out, perms[i].clone())
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_RBAC_ROLE_REVOKE_PERM {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let role_id = ctx.param_named("role_id") ?? ""
+        let perm_id = ctx.param_named("perm_id") ?? ""
+        try { vaelspire.core.revoke_permission_from_role(role_id, perm_id)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_RBAC_GROUP_MEMBERS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let gid = ctx.param_named("group_id") ?? ""
+        let members = try { vaelspire.core.list_group_members(gid)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"members\":[")
+        let i = 0u64
+        while i < members.len() {
+            if i > 0u64 { out.push_str(",") }
+            std.json.push_str(mut out, members[i].clone())
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_RBAC_GROUP_MEMBER_REMOVE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let gid = ctx.param_named("group_id") ?? ""
+        let uid = ctx.param_named("user_id") ?? ""
+        try { vaelspire.core.remove_group_member(gid, uid)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_RBAC_GROUP_ROLES_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let gid = ctx.param_named("group_id") ?? ""
+        let roles = try { vaelspire.core.list_group_roles(gid)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"role_ids\":[")
+        let i = 0u64
+        while i < roles.len() {
+            if i > 0u64 { out.push_str(",") }
+            std.json.push_str(mut out, roles[i].clone())
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_RBAC_APP_REGISTRY {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let apps = try { vaelspire.core.list_app_registry(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"apps\":[")
+        let i = 0u64
+        while i < apps.len() {
+            if i > 0u64 { out.push_str(",") }
+            let a = apps[i].clone()
+            out.push_str("{\"app_id\":")
+            std.json.push_str(mut out, a.app_id)
+            out.push_str(",\"display_name\":")
+            std.json.push_str(mut out, a.display_name)
+            out.push_str(",\"roles_managed_by_app\":")
+            out.push_str(if a.roles_managed_by_app { "true" } else { "false" })
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_RBAC_APP_SYNC {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let app_id = ctx.param_named("app_id") ?? ""
+        let display_name = json_str_or(body.clone(), "display_name", app_id.clone())
+        let desc = json_str_or(body.clone(), "description", "")
+        let launch_url = json_str_or(body.clone(), "launch_url", "")
+        let roles_raw = json_str_or(body.clone(), "roles_csv", "")
+        let perms_raw = json_str_or(body, "permissions_csv", "")
+        let roles: Vec<str> = if roles_raw.is_empty() { [] } else { roles_raw.split(",") }
+        let perms: Vec<str> = if perms_raw.is_empty() { [] } else { perms_raw.split(",") }
+        let entry = try { vaelspire.core.sync_app_rbac(p.tenant_id, app_id, display_name, desc, launch_url, perms, roles, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"app_id\":\"${entry.app_id}\",\"roles_managed_by_app\":true,\"permissions_managed_by_app\":true}")
+    }
+
+    // --- Bots & Email Rules ---
+    if rid == RT_BOTS_EMAIL_RULES_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let rules = try { vaelspire.core.list_email_rules(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"rules\":[")
+        let i = 0u64
+        while i < rules.len() {
+            if i > 0u64 { out.push_str(",") }
+            let r = rules[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, r.id)
+            out.push_str(",\"kind\":")
+            std.json.push_str(mut out, r.kind)
+            out.push_str(",\"pattern\":")
+            std.json.push_str(mut out, r.pattern)
+            out.push_str(",\"reason\":")
+            std.json.push_str(mut out, r.reason)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_BOTS_EMAIL_RULES_CREATE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let kind = json_str_or(body.clone(), "kind", "block_domain")
+        let pattern = json_str_or(body.clone(), "pattern", "")
+        let reason = json_str_or(body, "reason", "")
+        let rule = try { vaelspire.core.create_email_rule(p.tenant_id, kind, pattern, reason, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, "{\"id\":\"${rule.id}\",\"kind\":\"${rule.kind}\",\"pattern\":\"${rule.pattern}\"}")
+    }
+
+    if rid == RT_BOTS_EMAIL_RULES_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let id = ctx.param_named("id") ?? ""
+        try { vaelspire.core.delete_email_rule(p.tenant_id, id)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_BOTS_POLICY_GET {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let pol = try { vaelspire.core.load_bot_policy(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"block_disposable_emails\":${pol.block_disposable_emails},\"require_human_for_signup\":${pol.require_human_for_signup},\"auto_tag_bot_domains\":${pol.auto_tag_bot_domains},\"bot_max_token_ttl_secs\":${pol.bot_max_token_ttl_secs}}")
+    }
+
+    if rid == RT_BOTS_POLICY_PUT {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let cur = try { vaelspire.core.load_bot_policy(p.tenant_id.clone())? } catch { e => return core_err_resp(e) }
+        let next = vaelspire.core.BotPolicy {
+            tenant_id: p.tenant_id,
+            block_disposable_emails: json_bool_or(body.clone(), "block_disposable_emails", cur.block_disposable_emails),
+            require_human_for_signup: json_bool_or(body.clone(), "require_human_for_signup", cur.require_human_for_signup),
+            auto_tag_bot_domains: json_bool_or(body.clone(), "auto_tag_bot_domains", cur.auto_tag_bot_domains),
+            bot_max_token_ttl_secs: json_u64_or(body.clone(), "bot_max_token_ttl_secs", cur.bot_max_token_ttl_secs),
+            bot_forbidden_scopes_json: json_str_or(body, "bot_forbidden_scopes_json", cur.bot_forbidden_scopes_json),
+            updated_at: now,
+        }
+        let saved = try { vaelspire.core.save_bot_policy(next, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"block_disposable_emails\":${saved.block_disposable_emails},\"bot_max_token_ttl_secs\":${saved.bot_max_token_ttl_secs}}")
+    }
+
+    if rid == RT_BOTS_USERS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let bots = try { vaelspire.core.list_bot_users(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"bots\":[")
+        let i = 0u64
+        while i < bots.len() {
+            if i > 0u64 { out.push_str(",") }
+            let b = bots[i].clone()
+            out.push_str("{\"user_id\":")
+            std.json.push_str(mut out, b.user_id)
+            out.push_str(",\"account_kind\":")
+            std.json.push_str(mut out, b.account_kind.as_str())
+            out.push_str(",\"owner_user_id\":")
+            std.json.push_str(mut out, b.owner_user_id)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_BOTS_SET_KIND {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let uid = ctx.param_named("user_id") ?? ""
+        let kind_str = json_str_or(body.clone(), "account_kind", "bot")
+        let kind = vaelspire.core.AccountKind.parse(kind_str) ?? vaelspire.core.AccountKind.Bot
+        let signal = json_str_or(body.clone(), "signal", "admin")
+        let owner = json_str_or(body, "owner_user_id", "")
+        let meta = try { vaelspire.core.set_user_account_kind(p.tenant_id, uid, kind, signal, owner, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"user_id\":\"${meta.user_id}\",\"account_kind\":\"${meta.account_kind.as_str()}\"}")
+    }
+
+    if rid == RT_BOTS_SUSPEND {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let uid = ctx.param_named("user_id") ?? ""
+        let reason = json_str_or(body, "reason", "admin suspended")
+        let n = try { vaelspire.core.suspend_user_bots(p.tenant_id, uid, reason, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"suspended_bots\":${n}}")
+    }
+
+    // --- Org Portal Policy, Domains, IdPs ---
+    if rid == RT_ORG_POLICY_GET {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let pol = try { vaelspire.core.load_org_policy(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"email_policy\":\"${pol.email_policy.as_str()}\",\"session_sliding\":${pol.session_sliding},\"session_idle_secs\":${pol.session_idle_secs},\"session_absolute_secs\":${pol.session_absolute_secs},\"break_glass_enabled\":${pol.break_glass_enabled}}")
+    }
+
+    if rid == RT_ORG_POLICY_PUT {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let cur = try { vaelspire.core.load_org_policy(p.tenant_id.clone())? } catch { e => return core_err_resp(e) }
+        let ep_str = json_str_or(body.clone(), "email_policy", cur.email_policy.as_str())
+        let ep = vaelspire.core.EmailPolicy.parse(ep_str) ?? cur.email_policy
+        let next = vaelspire.core.OrgPolicy {
+            tenant_id: p.tenant_id,
+            email_policy: ep,
+            session_sliding: json_bool_or(body.clone(), "session_sliding", cur.session_sliding),
+            session_idle_secs: json_u64_or(body.clone(), "session_idle_secs", cur.session_idle_secs),
+            session_absolute_secs: json_u64_or(body.clone(), "session_absolute_secs", cur.session_absolute_secs),
+            break_glass_enabled: json_bool_or(body, "break_glass_enabled", cur.break_glass_enabled),
+            updated_at: now,
+        }
+        let saved = try { vaelspire.core.save_org_policy(next, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"email_policy\":\"${saved.email_policy.as_str()}\",\"session_sliding\":${saved.session_sliding}}")
+    }
+
+    if rid == RT_ORG_DOMAINS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let doms = try { vaelspire.core.list_org_domains(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"domains\":[")
+        let i = 0u64
+        while i < doms.len() {
+            if i > 0u64 { out.push_str(",") }
+            let d = doms[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, d.id)
+            out.push_str(",\"domain\":")
+            std.json.push_str(mut out, d.domain)
+            out.push_str(",\"txt_token\":")
+            std.json.push_str(mut out, d.txt_token)
+            out.push_str(",\"verified\":")
+            out.push_str(if d.verified { "true" } else { "false" })
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ORG_DOMAINS_ADD {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let dom = json_str_or(body, "domain", "")
+        let created = try { vaelspire.core.add_org_domain(p.tenant_id, dom, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, "{\"id\":\"${created.id}\",\"domain\":\"${created.domain}\",\"txt_token\":\"${created.txt_token}\",\"verified\":false}")
+    }
+
+    if rid == RT_ORG_DOMAINS_VERIFY {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let id = ctx.param_named("id") ?? ""
+        try { vaelspire.core.mark_org_domain_verified(p.tenant_id, id.clone(), now)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"id\":\"${id}\",\"verified\":true}")
+    }
+
+    if rid == RT_ORG_IDPS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let idps = try { vaelspire.core.list_org_idps(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"idps\":[")
+        let i = 0u64
+        while i < idps.len() {
+            if i > 0u64 { out.push_str(",") }
+            let idp = idps[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, idp.id)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, idp.name)
+            out.push_str(",\"protocol\":")
+            std.json.push_str(mut out, idp.protocol)
+            out.push_str(",\"issuer_url\":")
+            std.json.push_str(mut out, idp.issuer_url)
+            out.push_str(",\"enabled\":")
+            out.push_str(if idp.enabled { "true" } else { "false" })
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ORG_IDPS_CREATE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let issuer = json_str_or(body.clone(), "issuer_url", "")
+        if !issuer.is_empty() && !cfg.allow_private_outbound {
+            try { vaelspire.core.validate_outbound_url(issuer.clone(), false, false)? } catch { e => return core_err_resp(e) }
+        }
+        let idp = try { vaelspire.core.create_org_idp(
+            p.tenant_id,
+            json_str_or(body.clone(), "name", "Upstream IdP"),
+            json_str_or(body.clone(), "protocol", "oidc"),
+            issuer,
+            json_str_or(body.clone(), "client_id", ""),
+            json_str_or(body.clone(), "client_secret", ""),
+            json_str_or(body.clone(), "scopes", "openid email profile"),
+            json_str_or(body.clone(), "domains_json", "[]"),
+            json_str_or(body.clone(), "claim_mapping_json", "{}"),
+            json_str_or(body.clone(), "extra_config_json", "{}"),
+            json_bool_or(body.clone(), "enabled", true),
+            json_bool_or(body, "auto_provision", true),
+            now,
+        )? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, "{\"id\":\"${idp.id}\",\"name\":\"${idp.name}\",\"protocol\":\"${idp.protocol}\"}")
+    }
+
+    if rid == RT_ORG_IDPS_PATCH {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let id = ctx.param_named("id") ?? ""
+        let iss = json_str(body.clone(), "issuer_url")
+        if iss is .Some(u) && !u.is_empty() && !cfg.allow_private_outbound {
+            try { vaelspire.core.validate_outbound_url(u, false, false)? } catch { e => return core_err_resp(e) }
+        }
+        let en: Option<bool> = if body.contains("\"enabled\"") { Option.Some(json_bool_or(body.clone(), "enabled", true)) } else { Option.None }
+        let ap: Option<bool> = if body.contains("\"auto_provision\"") { Option.Some(json_bool_or(body.clone(), "auto_provision", true)) } else { Option.None }
+        let updated = try { vaelspire.core.update_org_idp(
+            p.tenant_id,
+            id,
+            json_str(body.clone(), "name"),
+            iss,
+            json_str(body.clone(), "client_id"),
+            json_str(body.clone(), "client_secret"),
+            json_str(body.clone(), "scopes"),
+            json_str(body.clone(), "domains_json"),
+            json_str(body.clone(), "claim_mapping_json"),
+            json_str(body, "extra_config_json"),
+            en,
+            ap,
+            now,
+        )? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"id\":\"${updated.id}\",\"name\":\"${updated.name}\",\"enabled\":${updated.enabled}}")
+    }
+
+    if rid == RT_ORG_IDPS_TEST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let id = ctx.param_named("id") ?? ""
+        let idp = try { vaelspire.core.get_org_idp(p.tenant_id, id)? } catch { e => return core_err_resp(e) }
+        if !idp.issuer_url.is_empty() && !cfg.allow_private_outbound {
+            try { vaelspire.core.validate_outbound_url(idp.issuer_url.clone(), false, false)? } catch { e => return core_err_resp(e) }
+        }
+        return json_ok(200u16, "{\"ok\":true,\"idp_id\":\"${idp.id}\",\"protocol\":\"${idp.protocol}\"}")
+    }
+
+    if rid == RT_ORG_IDPS_PREVIEW_MAPPING {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let id = ctx.param_named("id") ?? ""
+        let _ = try { vaelspire.core.get_org_idp(p.tenant_id, id)? } catch { e => return core_err_resp(e) }
+        let email = json_str_or(body.clone(), "email", json_str_or(body.clone(), "upn", ""))
+        let sub = json_str_or(body.clone(), "sub", json_str_or(body.clone(), "oid", ""))
+        let name = json_str_or(body.clone(), "name", email.clone())
+        let role_in = json_str_or(body, "role", "member")
+        let safe_role = if role_in == "super_admin" { "member" } else { role_in }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"email\":")
+        std.json.push_str(mut out, email)
+        out.push_str(",\"subject\":")
+        std.json.push_str(mut out, sub)
+        out.push_str(",\"display_name\":")
+        std.json.push_str(mut out, name)
+        out.push_str(",\"roles\":[")
+        std.json.push_str(mut out, safe_role)
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_ORG_IDPS_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let id = ctx.param_named("id") ?? ""
+        try { vaelspire.core.delete_org_idp(p.tenant_id, id)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    // --- SCIM 2.0 Users & Groups CRUD ---
+    if rid == RT_SCIM_USERS_CREATE {
+        let tid = match resolve_scim_tenant(ctx.clone(), cfg.clone()) {
+            .Some(t) => t,
+            .None => return json_err(401u16, "valid SCIM bearer token required"),
+        }
+        let email = json_str_or(body.clone(), "userName", json_str_or(body, "email", ""))
+        if email.is_empty() { return json_err(400u16, "userName is required") }
+        let eng = build_auth_engine(cfg.clone())
+        let pw = try { vaelspire.core.random_hex(24u64)? } catch { _ => "ScimProvisioned-Pw-123!" }
+        let u = try { eng.register(tid, email.clone(), pw, now)? } catch { e => return auth_err_resp(e) }
+        return json_ok(201u16, vaelspire.protocols.scim_user_json(u.id, u.email, true))
+    }
+
+    if rid == RT_SCIM_USERS_GET {
+        let tid = match resolve_scim_tenant(ctx.clone(), cfg.clone()) {
+            .Some(t) => t,
+            .None => return json_err(401u16, "valid SCIM bearer token required"),
+        }
+        let uid = ctx.param_named("id") ?? ""
+        let u = try { vaelspire.core.get_tenant_user(tid, uid)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, vaelspire.protocols.scim_user_json(u.id, u.email, !u.disabled))
+    }
+
+    if rid == RT_SCIM_USERS_PATCH {
+        let tid = match resolve_scim_tenant(ctx.clone(), cfg.clone()) {
+            .Some(t) => t,
+            .None => return json_err(401u16, "valid SCIM bearer token required"),
+        }
+        let uid = ctx.param_named("id") ?? ""
+        let active = json_bool_or(body, "active", true)
+        let u = try { vaelspire.core.update_tenant_user(tid, uid, .Some(!active), .None)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, vaelspire.protocols.scim_user_json(u.id, u.email, !u.disabled))
+    }
+
+    if rid == RT_SCIM_USERS_DELETE {
+        let tid = match resolve_scim_tenant(ctx.clone(), cfg.clone()) {
+            .Some(t) => t,
+            .None => return json_err(401u16, "valid SCIM bearer token required"),
+        }
+        let uid = ctx.param_named("id") ?? ""
+        try { vaelspire.core.soft_delete_user(tid, uid, now)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_SCIM_GROUPS_CREATE {
+        let tid = match resolve_scim_tenant(ctx.clone(), cfg.clone()) {
+            .Some(t) => t,
+            .None => return json_err(401u16, "valid SCIM bearer token required"),
+        }
+        let name = json_str_or(body, "displayName", "")
+        if name.is_empty() { return json_err(400u16, "displayName is required") }
+        let g = try { vaelspire.core.create_group(tid, name, "SCIM provisioned group", now)? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, vaelspire.protocols.scim_group_json(g.id, g.name, []))
+    }
+
+    if rid == RT_SCIM_GROUPS_GET {
+        let tid = match resolve_scim_tenant(ctx.clone(), cfg.clone()) {
+            .Some(t) => t,
+            .None => return json_err(401u16, "valid SCIM bearer token required"),
+        }
+        let gid = ctx.param_named("id") ?? ""
+        let out = try { vaelspire.protocols.scim_get_group_json(tid, gid)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, out)
+    }
+
+    if rid == RT_SCIM_GROUPS_PATCH {
+        let tid = match resolve_scim_tenant(ctx.clone(), cfg.clone()) {
+            .Some(t) => t,
+            .None => return json_err(401u16, "valid SCIM bearer token required"),
+        }
+        let gid = ctx.param_named("id") ?? ""
+        let add_uid = json_str_or(body.clone(), "add_member", "")
+        if !add_uid.is_empty() {
+            try { vaelspire.core.add_group_member(gid.clone(), add_uid, now)? } catch { e => return core_err_resp(e) }
+        }
+        let rem_uid = json_str_or(body, "remove_member", "")
+        if !rem_uid.is_empty() {
+            try { vaelspire.core.remove_group_member(gid.clone(), rem_uid)? } catch { e => return core_err_resp(e) }
+        }
+        let out = try { vaelspire.protocols.scim_get_group_json(tid, gid)? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, out)
+    }
+
+    if rid == RT_SCIM_GROUPS_DELETE {
+        let tid = match resolve_scim_tenant(ctx.clone(), cfg.clone()) {
+            .Some(t) => t,
+            .None => return json_err(401u16, "valid SCIM bearer token required"),
+        }
+        let gid = ctx.param_named("id") ?? ""
+        try { vaelspire.protocols.scim_delete_group(tid, gid)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    // --- Embedded UI routes ---
+    if rid == RT_UI_INDEX || rid == RT_UI_ASSET {
+        let req_path = ctx.param_named("path") ?? ""
+        if req_path.contains("..") {
+            return json_err(400u16, "invalid asset path")
+        }
+        let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Vaelspire — Obsidian Forge</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><div id=\"app\" data-vaelspire-ui=\"obsidian-forge\" data-ui-config=\"/ui-config.json\"><h1>Vaelspire Console</h1></div></body></html>"
+        return neotales.web.Reply.bytes(200u16, std.bytes.of_str(html)).with_content_type("text/html; charset=utf-8").into_response()
+    }
+
+    handle_federation_route(mut ctx, cfg, now, body)
+}

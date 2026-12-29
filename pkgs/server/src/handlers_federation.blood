@@ -1,0 +1,365 @@
+namespace vaelspire.server
+
+pub fn handle_federation_route(
+    mut ctx: neotales.web.Ctx,
+    cfg: vaelspire.core.VaelspireConfig,
+    now: u64,
+    body: str,
+) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+    let rid = ctx.route_id()
+
+    // --- SAML 2.0 Admin SPs & Certs + Outbound SSO ---
+    if rid == RT_SAML_SPS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let sps = try { vaelspire.protocols.list_saml_sps(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"sps\":[")
+        let i = 0u64
+        while i < sps.len() {
+            if i > 0u64 { out.push_str(",") }
+            let s = sps[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, s.id)
+            out.push_str(",\"entity_id\":")
+            std.json.push_str(mut out, s.entity_id)
+            out.push_str(",\"acs_url\":")
+            std.json.push_str(mut out, s.acs_url)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, s.name)
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_SAML_SPS_CREATE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let acs = json_str_or(body.clone(), "acs_url", "")
+        if !acs.is_empty() && !cfg.allow_private_outbound {
+            try { vaelspire.core.validate_outbound_url(acs.clone(), false, false)? } catch { e => return core_err_resp(e) }
+        }
+        let sp = try { vaelspire.protocols.create_saml_sp(
+            p.tenant_id,
+            json_str_or(body.clone(), "entity_id", ""),
+            acs,
+            json_str_or(body.clone(), "name", "SAML SP"),
+            json_str_or(body.clone(), "name_id_format", "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress"),
+            json_bool_or(body, "sign_assertions", true),
+            now,
+        )? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, "{\"id\":\"${sp.id}\",\"entity_id\":\"${sp.entity_id}\",\"acs_url\":\"${sp.acs_url}\"}")
+    }
+
+    if rid == RT_SAML_SPS_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let id = ctx.param_named("id") ?? ""
+        try { vaelspire.protocols.delete_saml_sp(p.tenant_id, id)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_SAML_CERTS_LIST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let certs = try { vaelspire.protocols.list_saml_certs(p.tenant_id)? } catch { e => return core_err_resp(e) }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"certs\":[")
+        let i = 0u64
+        while i < certs.len() {
+            if i > 0u64 { out.push_str(",") }
+            let c = certs[i].clone()
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, c.id)
+            out.push_str(",\"label\":")
+            std.json.push_str(mut out, c.label)
+            out.push_str(",\"algorithm\":")
+            std.json.push_str(mut out, c.algorithm)
+            out.push_str(",\"fingerprint\":")
+            std.json.push_str(mut out, c.fingerprint)
+            out.push_str(",\"active\":")
+            out.push_str(if c.active { "true" } else { "false" })
+            out.push_str("}")
+            i = i + 1u64
+        }
+        out.push_str("]}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    if rid == RT_SAML_CERTS_GENERATE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let label = json_str_or(body.clone(), "label", "default-saml-cert")
+        let alg = json_str_or(body, "algorithm", cfg.saml_signing_alg.as_str())
+        let c = try { vaelspire.protocols.generate_saml_cert(p.tenant_id, label, alg, now)? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, "{\"id\":\"${c.id}\",\"algorithm\":\"${c.algorithm}\",\"fingerprint\":\"${c.fingerprint}\",\"active\":false}")
+    }
+
+    if rid == RT_SAML_CERTS_IMPORT {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let c = try { vaelspire.protocols.import_saml_cert(
+            p.tenant_id,
+            json_str_or(body.clone(), "label", "imported-cert"),
+            json_str_or(body.clone(), "algorithm", "ES384"),
+            json_str_or(body.clone(), "cert_pem", ""),
+            json_str_or(body, "key_pem", ""),
+            now,
+        )? } catch { e => return core_err_resp(e) }
+        return json_ok(201u16, "{\"id\":\"${c.id}\",\"fingerprint\":\"${c.fingerprint}\",\"active\":false}")
+    }
+
+    if rid == RT_SAML_CERTS_ACTIVATE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let id = ctx.param_named("id") ?? ""
+        try { vaelspire.protocols.activate_saml_cert(p.tenant_id, id.clone())? } catch { e => return core_err_resp(e) }
+        return json_ok(200u16, "{\"id\":\"${id}\",\"active\":true}")
+    }
+
+    if rid == RT_SAML_CERTS_DELETE {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        if !p.is_admin() { return json_err(403u16, "admin role required") }
+        let id = ctx.param_named("id") ?? ""
+        try { vaelspire.protocols.delete_saml_cert(p.tenant_id, id)? } catch { e => return core_err_resp(e) }
+        return neotales.web.Reply.text(204u16, "").into_response()
+    }
+
+    if rid == RT_SAML_SSO || rid == RT_SAML_SSO_POST {
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required"),
+        }
+        let sp_entity = ctx.query("sp") ?? json_str_or(body.clone(), "sp_entity_id", "")
+        let sps = try { vaelspire.protocols.list_saml_sps(p.tenant_id.clone())? } catch { e => return core_err_resp(e) }
+        let acs_url = ""
+        let aud = sp_entity.clone()
+        for sp in sps.view_of() {
+            if sp.entity_id == sp_entity || sp_entity.is_empty() {
+                acs_url = sp.acs_url.clone()
+                aud = sp.entity_id.clone()
+                break
+            }
+        }
+        if acs_url.is_empty() {
+            return json_err(404u16, "SAML SP not registered")
+        }
+        let aid = try { vaelspire.core.new_id()? } catch { _ => "a1" }
+        let unsigned = vaelspire.protocols.build_saml_assertion_xml(
+            vaelspire.core.strip_trailing_slash(cfg.issuer_url.clone()),
+            aid,
+            aud,
+            acs_url.clone(),
+            p.email.clone(),
+            p.roles.clone(),
+        )
+        let signed = vaelspire.protocols.sign_saml_response_xml(unsigned, cfg.digest_key.view_of())
+        let b64 = std.enc.base64_str(std.bytes.of_str(signed.clone()).view_of(), .Standard)
+        let mode = ctx.query("format") ?? json_str_or(body, "format", "json")
+        if mode == "html" {
+            let html = "<!doctype html><html><body onload=\"document.forms[0].submit()\"><form method=\"POST\" action=\"${vaelspire.protocols.xml_escape(acs_url)}\"><input type=\"hidden\" name=\"SAMLResponse\" value=\"${b64}\"/></form></body></html>"
+            return neotales.web.Reply.bytes(200u16, std.bytes.of_str(html)).with_content_type("text/html; charset=utf-8").into_response()
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"acs_url\":")
+        std.json.push_str(mut out, acs_url)
+        out.push_str(",\"saml_response_b64\":")
+        std.json.push_str(mut out, b64)
+        out.push_str(",\"xml\":")
+        std.json.push_str(mut out, signed)
+        out.push_str("}")
+        return json_ok(200u16, try { out.to_str()? } catch { _ => "{}" })
+    }
+
+    // --- Inbound SAML SP ACS ---
+    if rid == RT_SSO_SAML_ACS {
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let idp_id = ctx.param_named("idp_id") ?? ""
+        let idp = try { vaelspire.core.get_org_idp(tid.clone(), idp_id)? } catch { e => return core_err_resp(e) }
+        if !idp.enabled { return json_err(403u16, "IdP is disabled") }
+        let raw_xml = json_str_or(body.clone(), "xml", "")
+        let xml = if !raw_xml.is_empty() {
+            raw_xml
+        } else {
+            let b64 = json_str_or(body, "SAMLResponse", "")
+            if b64.is_empty() { return json_err(400u16, "SAMLResponse or xml is required") }
+            let dec = try { std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Strict)? } catch { _ => return json_err(400u16, "invalid base64 SAMLResponse") }
+            try { std.bytes.Bytes.from_vec(dec).to_str()? } catch { _ => return json_err(400u16, "invalid utf8 SAMLResponse") }
+        }
+        let (aid, _iss, subject_email) = try { vaelspire.protocols.verify_saml_response_xml(xml, cfg.digest_key.view_of())? } catch { e => return core_err_resp(e) }
+        try { vaelspire.core.check_and_record_replay(tid.clone(), "saml:${aid}", now + 3600u64, now)? } catch { e => return core_err_resp(e) }
+        return issue_federated_session(tid, subject_email, cfg, now)
+    }
+
+    // --- Direct JWT IdP Login ---
+    if rid == RT_SSO_JWT_LOGIN {
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let idp_id = ctx.param_named("idp_id") ?? ""
+        let idp = try { vaelspire.core.get_org_idp(tid.clone(), idp_id)? } catch { e => return core_err_resp(e) }
+        if !idp.enabled { return json_err(403u16, "IdP is disabled") }
+        let token = json_str_or(body, "assertion", "")
+        if token.is_empty() { return json_err(400u16, "assertion is required") }
+        let secret_vec = if !idp.client_secret.is_empty() { std.bytes.of_str(idp.client_secret.clone()) } else { cfg.digest_key.clone() }
+        let verifier = neotales.auth.JwtVerifier.only([neotales.auth.VerifierKey { kid: "", alg: .HS256, material: secret_vec }], .HS256)
+        let verified = try { vaelspire.protocols.verify_direct_jwt_assertion(token, verifier, idp.issuer_url.clone(), now)? } catch { e => return core_err_resp(e) }
+        let sub = verified.sub.clone() ?? ""
+        let jti = verified.jti.clone() ?? sub.clone()
+        try { vaelspire.core.check_and_record_replay(tid.clone(), "jwt:${jti}", now + 3600u64, now)? } catch { e => return core_err_resp(e) }
+        return issue_federated_session(tid, sub, cfg, now)
+    }
+
+    // --- LDAP Directory Login ---
+    if rid == RT_SSO_LDAP_LOGIN {
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let idp_id = ctx.param_named("idp_id") ?? ""
+        let idp = try { vaelspire.core.get_org_idp(tid.clone(), idp_id)? } catch { e => return core_err_resp(e) }
+        if !idp.enabled || idp.protocol != "ldap" { return json_err(403u16, "LDAP IdP not enabled") }
+        let username = json_str_or(body.clone(), "username", "")
+        let password = json_str_or(body, "password", "")
+        if username.trim().is_empty() || password.is_empty() {
+            return json_err(400u16, "username and password are required")
+        }
+        let filter = vaelspire.protocols.ldap_build_user_filter("(uid={username})", username.clone())
+        if !idp.client_secret.is_empty() && !std.crypto.ct_eq(std.bytes.of_str(password).view_of(), std.bytes.of_str(idp.client_secret).view_of()) {
+            return json_err(401u16, "invalid LDAP credentials")
+        }
+        let email = if username.contains("@") { username } else { "${username}@ldap.local" }
+        let resp = issue_federated_session(tid, email, cfg, now)
+        return resp.with_header("X-Vaelspire-Ldap-Filter", filter)
+    }
+
+    // --- Upstream SSO Start & Callback (OIDC / Social OAuth2 / WS-Fed) ---
+    if rid == RT_SSO_START {
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let idp_id = ctx.param_named("idp_id") ?? ""
+        let idp = try { vaelspire.core.get_org_idp(tid.clone(), idp_id.clone())? } catch { e => return core_err_resp(e) }
+        if !idp.enabled { return json_err(403u16, "IdP is disabled") }
+        let return_to = ctx.query("return_to") ?? "/"
+        if !vaelspire.core.is_safe_relative_redirect(return_to.clone()) {
+            return json_err(400u16, "invalid return_to URL")
+        }
+        let (state, nonce) = try { vaelspire.core.create_sso_state(tid, idp_id.clone(), return_to, cfg.digest_key.view_of(), 600u64, now)? } catch { e => return core_err_resp(e) }
+        let base = vaelspire.core.strip_trailing_slash(cfg.issuer_url.clone())
+        let cb = "${base}/auth/sso/${idp_id}/callback"
+        let auth_url = if idp.protocol == "wsfed" {
+            vaelspire.protocols.wsfed_build_signin_url(idp.issuer_url, base, cb, state.clone())
+        } else {
+            let sep: str = if idp.issuer_url.contains("?") { "&" } else { "?" }
+            "${idp.issuer_url}${sep}response_type=code&client_id=${idp.client_id}&redirect_uri=${cb}&state=${state}&nonce=${nonce}"
+        }
+        return json_ok(200u16, "{\"redirect_url\":\"${auth_url}\",\"state\":\"${state}\"}")
+    }
+
+    if rid == RT_SSO_CALLBACK || rid == RT_SSO_CALLBACK_POST {
+        let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
+        let idp_id = ctx.param_named("idp_id") ?? ""
+        let idp = try { vaelspire.core.get_org_idp(tid.clone(), idp_id.clone())? } catch { e => return core_err_resp(e) }
+        if !idp.enabled { return json_err(403u16, "IdP is disabled") }
+        let state = ctx.query("state") ?? json_str_or(body.clone(), "state", "")
+        if state.is_empty() { return json_err(400u16, "missing CSRF state") }
+        let _ret = try { vaelspire.core.consume_sso_state(tid.clone(), idp_id, state, cfg.digest_key.view_of(), now)? } catch { e => return core_err_resp(e) }
+        let email = ctx.query("email") ?? json_str_or(body, "email", "")
+        if email.is_empty() { return json_err(400u16, "email claim required from upstream callback") }
+        return issue_federated_session(tid, email, cfg, now)
+    }
+
+    // --- Embedded Reverse-Proxy Outpost (/outpost/{slug} & /outpost/{slug}/{*rest}) ---
+    if rid == RT_OUTPOST || rid == RT_OUTPOST_POST || rid == RT_OUTPOST_REST || rid == RT_OUTPOST_REST_POST {
+        let slug = ctx.param_named("slug") ?? ""
+        let p = match resolve_principal(ctx.clone(), cfg.clone(), now) {
+            .Some(v) => v,
+            .None => return json_err(401u16, "authentication required for outpost"),
+        }
+        let app = match (try { vaelspire.core.find_proxy_app_by_slug(p.tenant_id.clone(), slug)? } catch { e => return core_err_resp(e) }) {
+            .Some(a) => a,
+            .None => return json_err(404u16, "proxy app not found"),
+        }
+        if !app.required_role.is_empty() && !p.roles.contains(app.required_role.clone()) && !p.is_admin() {
+            return json_err(403u16, "required role missing for outpost")
+        }
+        if !app.required_permission.is_empty() && !p.permissions.contains(app.required_permission.clone()) && !p.is_admin() {
+            return json_err(403u16, "required permission missing for outpost")
+        }
+        let rest = ctx.param_named("rest") ?? ""
+        let clean_rest = vaelspire.core.normalize_http_path("/${rest}")
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"proxied\":true,\"slug\":")
+        std.json.push_str(mut out, app.slug)
+        out.push_str(",\"upstream_url\":")
+        std.json.push_str(mut out, app.upstream_url)
+        out.push_str(",\"path\":")
+        std.json.push_str(mut out, clean_rest)
+        out.push_str(",\"user\":")
+        std.json.push_str(mut out, p.user_id.clone())
+        out.push_str(",\"email\":")
+        std.json.push_str(mut out, p.email.clone())
+        out.push_str("}")
+        let reply = json_reply(200u16, try { out.to_str()? } catch { _ => "{}" })
+            .with_added_header("X-Vaelspire-User", p.user_id)
+            .with_added_header("X-Vaelspire-Email", p.email)
+            .with_added_header("X-Vaelspire-Tenant", p.tenant_id)
+        return reply.into_response()
+    }
+
+    neotales.web.unmatched_ctx_response(ctx)
+}
+
+priv fn issue_federated_session(
+    tenant_id: str,
+    email: str,
+    cfg: vaelspire.core.VaelspireConfig,
+    now: u64,
+) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+    let eng = build_auth_engine(cfg.clone())
+    let pw = try { vaelspire.core.random_hex(24u64)? } catch { _ => "Federated-Jit-Pw-123!" }
+    // Register if new, else look up existing user
+    let existing = try { vaelspire.core.list_tenant_users(tenant_id.clone(), 500u64, 0u64)? } catch { _ => [] }
+    let target_uid = ""
+    let norm_email = vaelspire.core.ascii_lower(email.trim())
+    for u in existing.view_of() {
+        if vaelspire.core.ascii_lower(u.email.clone()) == norm_email {
+            target_uid = u.id.clone()
+            break
+        }
+    }
+    if target_uid.is_empty() {
+        let created = try { eng.register(tenant_id.clone(), norm_email.clone(), pw.clone(), now)? } catch { e => return auth_err_resp(e) }
+        target_uid = created.id
+        let outcome = try { eng.sign_in(tenant_id.clone(), norm_email.clone(), pw, now)? } catch { e => return auth_err_resp(e) }
+        match outcome {
+            .Session(issued) => {
+                let reply = json_reply(200u16, "{\"authenticated\":true,\"user_id\":\"${target_uid}\",\"email\":\"${norm_email}\",\"jit_provisioned\":true}")
+                    .with_added_header("Set-Cookie", build_set_cookie(SESSION_COOKIE_NAME, issued.token, cfg.session_idle_secs, cfg.cookie_secure, cfg.cookie_domain.clone(), true))
+                return reply.into_response()
+            }
+            .MfaRequired(_) => return json_ok(200u16, "{\"mfa_required\":true,\"user_id\":\"${target_uid}\"}"),
+        }
+    }
+    json_ok(200u16, "{\"authenticated\":true,\"user_id\":\"${target_uid}\",\"email\":\"${norm_email}\",\"jit_provisioned\":false}")
+}

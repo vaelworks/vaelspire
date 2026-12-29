@@ -101,6 +101,56 @@ pub fn get_tenant_user(tenant_id: str, user_id: str) -> AdminUserSummary needs {
     }
 }
 
+pub fn update_tenant_user(
+    tenant_id: str,
+    user_id: str,
+    disabled: Option<bool>,
+    email_verified: Option<bool>,
+) -> AdminUserSummary needs { neotales.db.Db } fails { CoreError } {
+    let cur = get_tenant_user(tenant_id.clone(), user_id.clone())?
+    let new_disabled = disabled ?? cur.disabled
+    let new_verified = email_verified ?? cur.email_verified
+    let d = dialect()
+    db_exec(
+        "UPDATE ${qi(d, "auth_user")?} SET disabled = ${ph(d, 1u64)}, email_verified = ${ph(d, 2u64)} WHERE tenant_id = ${ph(d, 3u64)} AND id = ${ph(d, 4u64)}",
+        [vbool(new_disabled), vbool(new_verified), vtext(tenant_id.clone()), vtext(user_id.clone())],
+    )?
+    AdminUserSummary {
+        id: cur.id,
+        tenant_id: cur.tenant_id,
+        email: cur.email,
+        email_verified: new_verified,
+        disabled: new_disabled,
+        created_at: cur.created_at,
+        last_login_at: cur.last_login_at,
+    }
+}
+
+pub fn update_tenant(tenant_id: str, name: str) -> TenantSummary needs { neotales.db.Db } fails { CoreError } {
+    if name.trim().is_empty() {
+        fail .InvalidInput("tenant name is required")
+    }
+    let d = dialect()
+    let n = db_exec_rows(
+        "UPDATE ${qi(d, "auth_tenant")?} SET name = ${ph(d, 1u64)} WHERE id = ${ph(d, 2u64)}",
+        [vtext(name.trim()), vtext(tenant_id.clone())],
+    )?
+    if n == 0u64 {
+        fail .NotFound("tenant not found")
+    }
+    let rows = db_query(
+        "SELECT id, name, created_at FROM ${qi(d, "auth_tenant")?} WHERE id = ${ph(d, 1u64)}",
+        [vtext(tenant_id)],
+    )?
+    if rows.is_empty() { fail .NotFound("tenant not found") }
+    let row = rows[0u64].clone()
+    TenantSummary {
+        id: rt(row.clone(), "id")?,
+        name: rt(row.clone(), "name")?,
+        created_at: ru(row, "created_at")?,
+    }
+}
+
 pub fn list_tenants() -> Vec<TenantSummary> needs { neotales.db.Db } fails { CoreError } {
     let d = dialect()
     let rows = db_query("SELECT id, name, created_at FROM ${qi(d, "auth_tenant")?} ORDER BY created_at ASC", [])?

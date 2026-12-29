@@ -236,3 +236,156 @@ pub fn AnomalyDetector.reset(mut d: AnomalyDetector, key: str) {
     let _ = d.counts.remove(key.clone())
     let _ = d.window_start.remove(key)
 }
+
+/// Normalizes an HTTP request path to defeat traversal bypasses (`..`, `.`, `//`, `%2e`, `%2f`, `\`).
+pub fn normalize_http_path(raw: str) -> str {
+    let q_idx = try { raw.find("?")? } catch { _ => raw.len() }
+    let base = "${raw[0u64..q_idx]}"
+    let decoded = base
+        .replace("\\", "/")
+        .replace("%2e", ".")
+        .replace("%2E", ".")
+        .replace("%2f", "/")
+        .replace("%2F", "/")
+    let parts = decoded.split("/")
+    let stack: Vec<str> = []
+    for part in parts.view_of() {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if !stack.is_empty() {
+                let _ = try stack.pop()
+            }
+            continue
+        }
+        stack.push(part.clone())
+    }
+    if stack.is_empty() {
+        return "/"
+    }
+    let out = std.bytes.Bytes.new()
+    for seg in stack.view_of() {
+        out.push_str("/")
+        out.push_str(seg.clone())
+    }
+    try { out.to_str()? } catch { _ => "/" }
+}
+
+/// Validates a return URL against safe relative paths or `https://` URLs targeting `allowed_hosts`.
+pub fn validate_return_url(raw: str, allowed_hosts: Vec<str>) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.contains("\r") || trimmed.contains("\n") {
+        return false
+    }
+    if is_safe_relative_redirect(trimmed.clone()) {
+        return true
+    }
+    let lower = ascii_lower(trimmed.clone())
+    let after = if lower.starts_with("https://") {
+        "${trimmed[8u64..trimmed.len()]}"
+    } else if lower.starts_with("http://") {
+        "${trimmed[7u64..trimmed.len()]}"
+    } else {
+        return false
+    }
+    let slash_pos = try { after.find("/")? } catch { _ => after.len() }
+    let authority = "${after[0u64..slash_pos]}"
+    if authority.is_empty() || authority.contains("@") {
+        return false
+    }
+    let host_only = if authority.starts_with("[") {
+        let close = try { authority.find("]")? } catch { _ => return false }
+        "${authority[1u64..close]}"
+    } else {
+        let colon = try { authority.find(":")? } catch { _ => authority.len() }
+        "${authority[0u64..colon]}"
+    }
+    let h_lower = ascii_lower(host_only)
+    for allowed in allowed_hosts.view_of() {
+        if ascii_lower(allowed.trim()) == h_lower {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates `Origin`/`Referer` on cookie-authenticated state-changing requests.
+pub fn check_csrf_origin(
+    method: str,
+    origin: Option<str>,
+    referer: Option<str>,
+    allowed_origins: Vec<str>,
+    host: Option<str>,
+) -> bool {
+    let m = ascii_upper(method.trim())
+    if m == "GET" || m == "HEAD" || m == "OPTIONS" {
+        return true
+    }
+    let candidate = match origin {
+        .Some(o) => if !o.trim().is_empty() { o.trim() } else { "" },
+        .None => match referer {
+            .Some(r) => r.trim(),
+            .None => return true, // Non-browser / direct API client without Origin/Referer
+        },
+    }
+    if candidate.is_empty() || candidate == "null" {
+        return false
+    }
+    let cand_lower = ascii_lower(candidate.clone())
+    for ao in allowed_origins.view_of() {
+        let ao_clean = strip_trailing_slash(ascii_lower(ao.trim()))
+        if !ao_clean.is_empty() && (cand_lower == ao_clean || cand_lower.starts_with("${ao_clean}/")) {
+            return true
+        }
+    }
+    if host is .Some(h) && !h.trim().is_empty() {
+        let hl = ascii_lower(h.trim())
+        if cand_lower == "https://${hl}" || cand_lower.starts_with("https://${hl}/") || cand_lower == "http://${hl}" || cand_lower.starts_with("http://${hl}/") {
+            return true
+        }
+    }
+    false
+}
+
+/// Fixed-window DB-backed rate limiter returning `(allowed, retry_after_secs)`.
+pub fn check_rate_limit(
+    bucket_key: str,
+    max_hits: u64,
+    window_secs: u64,
+    now: u64,
+) -> (bool, u64) needs { neotales.db.Db } fails { CoreError } {
+    if max_hits == 0u64 || window_secs == 0u64 {
+        return (true, 0u64)
+    }
+    let d = dialect()
+    let rows = db_query(
+        "SELECT window_start, hits FROM ${qi(d, "vs_rate_limit")?} WHERE bucket_key = ${ph(d, 1u64)}",
+        [vtext(bucket_key.clone())],
+    )?
+    if rows.is_empty() {
+        db_exec(
+            "INSERT INTO ${qi(d, "vs_rate_limit")?} (bucket_key, window_start, hits) VALUES (${ph(d, 1u64)}, ${ph(d, 2u64)}, 1)",
+            [vtext(bucket_key), vbig(now)],
+        )?
+        return (true, 0u64)
+    }
+    let ws = ru(rows[0u64].clone(), "window_start")?
+    let hits = ru(rows[0u64].clone(), "hits")?
+    if now >= ws + window_secs {
+        db_exec(
+            "UPDATE ${qi(d, "vs_rate_limit")?} SET window_start = ${ph(d, 1u64)}, hits = 1 WHERE bucket_key = ${ph(d, 2u64)}",
+            [vbig(now), vtext(bucket_key)],
+        )?
+        return (true, 0u64)
+    }
+    if hits >= max_hits {
+        let retry_after = (ws + window_secs) - now
+        return (false, if retry_after == 0u64 { 1u64 } else { retry_after })
+    }
+    db_exec(
+        "UPDATE ${qi(d, "vs_rate_limit")?} SET hits = ${ph(d, 1u64)} WHERE bucket_key = ${ph(d, 2u64)}",
+        [vbig(hits + 1u64), vtext(bucket_key)],
+    )?
+    (true, 0u64)
+}
