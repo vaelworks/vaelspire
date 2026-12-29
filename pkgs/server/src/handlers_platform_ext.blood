@@ -5,7 +5,7 @@ pub fn handle_platform_ext_route(
     cfg: vaelspire.core.VaelspireConfig,
     now: u64,
     body: str,
-) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let rid = ctx.route_id()
 
     // --- Mail provider update & test ---
@@ -774,6 +774,24 @@ pub fn handle_platform_ext_route(
         }
         if !p.is_admin() { return json_err(403u16, "admin role required") }
         let id = ctx.param_named("id") ?? ""
+        let doh_url = json_str_or(body, "doh_url", "")
+        if !doh_url.is_empty() {
+            let doms = try { vaelspire.core.list_org_domains(p.tenant_id.clone())? } catch { e => return core_err_resp(e) }
+            let target_dom = ""
+            let target_tok = ""
+            for d in doms.view_of() {
+                if d.id == id {
+                    target_dom = d.domain.clone()
+                    target_tok = d.txt_token.clone()
+                    break
+                }
+            }
+            if target_dom.is_empty() { return json_err(404u16, "domain not found") }
+            let verified_dns = try { verify_domain_txt_via_doh(doh_url, target_dom, target_tok, cfg.allow_private_outbound)? } catch { e => return core_err_resp(e) }
+            if !verified_dns {
+                return json_err(400u16, "DNS TXT verification record not found via DoH")
+            }
+        }
         try { vaelspire.core.mark_org_domain_verified(p.tenant_id, id.clone(), now)? } catch { e => return core_err_resp(e) }
         return json_ok(200u16, "{\"id\":\"${id}\",\"verified\":true}")
     }
@@ -1012,14 +1030,17 @@ pub fn handle_platform_ext_route(
         return neotales.web.Reply.text(204u16, "").into_response()
     }
 
-    // --- Embedded UI routes ---
+    // --- Embedded UI routes (serves compiled ui/build static assets or Obsidian Forge fallback) ---
     if rid == RT_UI_INDEX || rid == RT_UI_ASSET {
         let req_path = ctx.param_named("path") ?? ""
-        if req_path.contains("..") {
-            return json_err(400u16, "invalid asset path")
+        if req_path.is_empty() {
+            let full_target = ctx.path()
+            let ui_pfx = "${cfg.routes.effective_ui_prefix()}/"
+            if full_target.starts_with(ui_pfx.clone()) {
+                req_path = "${full_target[ui_pfx.len()..full_target.len()]}"
+            }
         }
-        let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Vaelspire — Obsidian Forge</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><div id=\"app\" data-vaelspire-ui=\"obsidian-forge\" data-ui-config=\"/ui-config.json\"><h1>Vaelspire Console</h1></div></body></html>"
-        return neotales.web.Reply.bytes(200u16, std.bytes.of_str(html)).with_content_type("text/html; charset=utf-8").into_response()
+        return serve_ui_static_file(cfg.ui_dir, req_path)
     }
 
     handle_federation_route(mut ctx, cfg, now, body)

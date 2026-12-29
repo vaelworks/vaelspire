@@ -1,6 +1,6 @@
 namespace vaelspire.server
 
-pub fn handle_platform_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+pub fn handle_platform_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let body = body_text(ctx.clone())
     let rid = ctx.route_id()
 
@@ -153,13 +153,15 @@ pub fn handle_platform_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vael
             .None => return json_err(401u16, "authentication required"),
         }
         if !p.is_admin() { return json_err(403u16, "admin role required") }
-        let sev = json_str_or(body, "severity", "warn")
-        let _ = try { vaelspire.core.parse_alert_severity(sev)? } catch { e => return core_err_resp(e) }
-        let sinks = vaelspire.core.configured_alert_sinks(cfg)
+        let sev = json_str_or(body.clone(), "severity", "warn")
+        let msg = json_str_or(body, "message", "vaelspire alert test")
+        let _ = try { vaelspire.core.parse_alert_severity(sev.clone())? } catch { e => return core_err_resp(e) }
+        let sinks = vaelspire.core.configured_alert_sinks(cfg.clone())
         if sinks.is_empty() {
             return json_ok(200u16, "{\"enabled\":false,\"message\":\"no alert sinks configured\"}")
         }
-        return json_ok(200u16, "{\"enabled\":true,\"succeeded\":0,\"failed\":0,\"outcomes\":[]}")
+        let (ok, bad) = dispatch_alert_webhooks(cfg, sev, msg, now)
+        return json_ok(200u16, "{\"enabled\":true,\"succeeded\":${ok},\"failed\":${bad}}")
     }
 
     if rid == RT_BRANDING_PUBLIC {

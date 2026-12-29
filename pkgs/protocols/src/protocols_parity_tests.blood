@@ -129,3 +129,106 @@ test "passkeys registration and login ceremonies enforce one-time challenge cons
         assert list_user_passkeys("t1", "u1")?.is_empty()
     }
 }
+
+test "x509 saml cert generation across Ed25519/ES256/ES384 and XMLDSig exc-c14n sign/verify + tamper/XSW/wrong-key rejection" {
+    provide {
+        std.sys.Random.Live,
+    } {
+        let now = 1_700_000_000u64
+        let (ed_cert, ed_key, ed_fp) = generate_x509_saml_keypair("idp.example.com", "EdDSA", now, 86400u64 * 365u64)?
+        let (p256_cert, p256_key, _) = generate_x509_saml_keypair("idp.example.com", "ES256", now, 86400u64 * 365u64)?
+        let (p384_cert, p384_key, _) = generate_x509_saml_keypair("idp.example.com", "ES384", now, 86400u64 * 365u64)?
+        assert ed_cert.contains("BEGIN CERTIFICATE")
+        assert ed_key.contains("BEGIN PRIVATE KEY")
+        assert ed_fp.len() == 64u64
+        let (der_b64, parsed_fp) = parse_x509_cert_pem(ed_cert.clone())?
+        assert !der_b64.is_empty()
+        assert parsed_fp == ed_fp
+
+        let unsigned = build_saml_assertion_xml(
+            "https://idp.example.com",
+            "x509-assert-1",
+            "https://sp.example.com",
+            "https://sp.example.com/acs",
+            "alice@example.com",
+            ["admin"],
+        )
+
+        // Ed25519 sign + verify
+        let signed_ed = sign_saml_xml_with_x509(unsigned.clone(), ed_key, ed_cert.clone(), "EdDSA")?
+        assert signed_ed.contains("<ds:SignedInfo")
+        assert signed_ed.contains("<ds:X509Certificate>")
+        let (aid, iss, sub) = verify_saml_xml_with_x509(signed_ed.clone(), ed_cert.clone())?
+        assert aid == "_x509-assert-1"
+        assert iss == "https://idp.example.com"
+        assert sub == "alice@example.com"
+
+        // ES256 & ES384 sign + verify
+        let signed_p256 = sign_saml_xml_with_x509(unsigned.clone(), p256_key, p256_cert.clone(), "ES256")?
+        let (_, _, sub256) = verify_saml_xml_with_x509(signed_p256, p256_cert.clone())?
+        assert sub256 == "alice@example.com"
+
+        let signed_p384 = sign_saml_xml_with_x509(unsigned, p384_key, p384_cert.clone(), "ES384")?
+        let (_, _, sub384) = verify_saml_xml_with_x509(signed_p384, p384_cert.clone())?
+        assert sub384 == "alice@example.com"
+
+        // Wrong cert must fail
+        assert (try verify_saml_xml_with_x509(signed_ed.clone(), p256_cert)) is .Err(_)
+        // Tampered assertion must fail digest check
+        let tampered = signed_ed.replace("alice@example.com", "mallory@example.com")
+        assert (try verify_saml_xml_with_x509(tampered, ed_cert.clone())) is .Err(_)
+        // XSW duplicate Assertion must fail
+        let xsw = signed_ed.replace("</samlp:Response>", "<saml:Assertion ID=\"_evil\"><saml:Subject><saml:NameID>root@example.com</saml:NameID></saml:Subject></saml:Assertion></samlp:Response>")
+        assert (try verify_saml_xml_with_x509(xsw, ed_cert)) is .Err(_)
+    }
+}
+
+test "webauthn cryptographic assertion verification rejects bad rpIdHash, missing UP, cloned signCount, and tampered signature" {
+    provide {
+        std.sys.Random.Live,
+    } {
+        let key = neotales.x509.PrivateKey.generate_ed25519()?
+        let spki_pem = key.public_key().to_spki_pem()?
+        let rp_id = "auth.example.com"
+        let challenge = "Y2hhbGxlbmdlLTEyMzQ1"
+        let origin = "https://auth.example.com"
+        let client_data = "{\"type\":\"webauthn.get\",\"challenge\":\"${challenge}\",\"origin\":\"${origin}\"}"
+
+        // Build valid 37-byte authenticatorData: sha256(rp_id) || flags(0x01) || signCount(5)
+        let rp_hash = std.crypto.sha256(std.bytes.of_str(rp_id).view_of())
+        let auth_data: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < 32u64 { auth_data.push(rp_hash[i]); i = i + 1u64 }
+        auth_data.push(1u8) // UP=1
+        auth_data.push(0u8)
+        auth_data.push(0u8)
+        auth_data.push(0u8)
+        auth_data.push(5u8) // signCount = 5
+
+        let cd_hash = std.crypto.sha256(std.bytes.of_str(client_data.clone()).view_of())
+        let payload: Vec<u8> = []
+        for b in auth_data.view_of() { payload.push(b) }
+        let j: u64 = 0u64
+        while j < 32u64 { payload.push(cd_hash[j]); j = j + 1u64 }
+
+        let sig = key.sign(payload.view_of())?
+        let auth_b64 = std.enc.base64_str(auth_data.view_of(), .Standard)
+        let sig_b64 = std.enc.base64_str(sig.view_of(), .Standard)
+
+        // Valid assertion succeeds and returns new sign_count = 5
+        let sc = verify_webauthn_assertion(rp_id, challenge, origin, client_data.clone(), auth_b64.clone(), sig_b64.clone(), spki_pem.clone(), 4u64)?
+        assert sc == 5u64
+
+        // Cloned authenticator (sign_count <= prev_sign_count) rejected
+        assert (try verify_webauthn_assertion(rp_id, challenge, origin, client_data.clone(), auth_b64.clone(), sig_b64.clone(), spki_pem.clone(), 5u64)) is .Err(_)
+        // Wrong RP ID rejected
+        assert (try verify_webauthn_assertion("evil.example.com", challenge, origin, client_data.clone(), auth_b64.clone(), sig_b64.clone(), spki_pem.clone(), 0u64)) is .Err(_)
+        // Wrong challenge rejected
+        assert (try verify_webauthn_assertion(rp_id, "different-challenge", origin, client_data.clone(), auth_b64, sig_b64, spki_pem.clone(), 0u64)) is .Err(_)
+        // Tampered signature rejected
+        let bad_sig = sig.clone()
+        bad_sig[0u64] = bad_sig[0u64] ^ 0xFFu8
+        let bad_sig_b64 = std.enc.base64_str(bad_sig.view_of(), .Standard)
+        assert (try verify_webauthn_assertion(rp_id, challenge, origin, client_data, std.enc.base64_str(auth_data.view_of(), .Standard), bad_sig_b64, spki_pem, 0u64)) is .Err(_)
+    }
+}

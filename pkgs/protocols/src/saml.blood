@@ -119,16 +119,13 @@ pub fn list_saml_certs(tenant_id: str) -> Vec<SamlCert> needs { neotales.db.Db }
 pub fn generate_saml_cert(tenant_id: str, label: str, algorithm: str, now: u64) -> SamlCert needs { neotales.db.Db, std.sys.Random, std.sys.Clock } fails { vaelspire.core.CoreError } {
     let id = vaelspire.core.new_id()?
     let alg = if algorithm.trim().is_empty() { "ES384" } else { algorithm.trim() }
-    let key_material = vaelspire.core.random_hex(32u64)?
-    let cert_body = std.enc.base64_str(std.bytes.of_str("VAELSPIRE-SAML-CERT:${id}:${alg}:${key_material}").view_of(), .Standard)
-    let cert_pem = "-----BEGIN CERTIFICATE-----\n${cert_body}\n-----END CERTIFICATE-----"
-    let h = std.hash.blake3(std.bytes.of_str(cert_pem.clone()).view_of())
-    let fp = std.enc.hex_str(h)
-    let not_after = now + 31_536_000u64
+    let ttl_secs: u64 = 31_536_000u64
+    let (cert_pem, key_pem, fp) = generate_x509_saml_keypair(label.clone(), alg.clone(), now, ttl_secs)?
+    let not_after = now + ttl_secs
     let d = vaelspire.core.dialect()
     vaelspire.core.db_exec(
         "INSERT INTO ${vaelspire.core.qi(d, "vs_saml_cert")?} (id, tenant_id, label, algorithm, cert_pem, key_pem, fingerprint, active, not_after, created_at) VALUES (${vaelspire.core.ph(d, 1u64)}, ${vaelspire.core.ph(d, 2u64)}, ${vaelspire.core.ph(d, 3u64)}, ${vaelspire.core.ph(d, 4u64)}, ${vaelspire.core.ph(d, 5u64)}, ${vaelspire.core.ph(d, 6u64)}, ${vaelspire.core.ph(d, 7u64)}, 0, ${vaelspire.core.ph(d, 8u64)}, ${vaelspire.core.ph(d, 9u64)})",
-        [vaelspire.core.vtext(id.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(label.clone()), vaelspire.core.vtext(alg.clone()), vaelspire.core.vtext(cert_pem.clone()), vaelspire.core.vtext(key_material), vaelspire.core.vtext(fp.clone()), vaelspire.core.vbig(not_after), vaelspire.core.vbig(now)],
+        [vaelspire.core.vtext(id.clone()), vaelspire.core.vtext(tenant_id.clone()), vaelspire.core.vtext(label.clone()), vaelspire.core.vtext(alg.clone()), vaelspire.core.vtext(cert_pem.clone()), vaelspire.core.vtext(key_pem), vaelspire.core.vtext(fp.clone()), vaelspire.core.vbig(not_after), vaelspire.core.vbig(now)],
     )?
     SamlCert {
         id,
@@ -141,6 +138,17 @@ pub fn generate_saml_cert(tenant_id: str, label: str, algorithm: str, now: u64) 
         not_after,
         created_at: now,
     }
+}
+
+pub fn get_active_saml_cert_key(tenant_id: str) -> Option<(str, str, str)> needs { neotales.db.Db } fails { vaelspire.core.CoreError } {
+    let d = vaelspire.core.dialect()
+    let rows = vaelspire.core.db_query(
+        "SELECT algorithm, cert_pem, key_pem FROM ${vaelspire.core.qi(d, "vs_saml_cert")?} WHERE tenant_id = ${vaelspire.core.ph(d, 1u64)} AND active = 1 LIMIT 1",
+        [vaelspire.core.vtext(tenant_id)],
+    )?
+    if rows.is_empty() { return Option.None }
+    let r = rows[0u64].clone()
+    Option.Some((vaelspire.core.rt(r.clone(), "algorithm")?, vaelspire.core.rt(r.clone(), "cert_pem")?, vaelspire.core.rt(r, "key_pem")?))
 }
 
 pub fn activate_saml_cert(tenant_id: str, cert_id: str) -> () needs { neotales.db.Db } fails { vaelspire.core.CoreError } {

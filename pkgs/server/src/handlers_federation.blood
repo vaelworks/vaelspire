@@ -5,7 +5,7 @@ pub fn handle_federation_route(
     cfg: vaelspire.core.VaelspireConfig,
     now: u64,
     body: str,
-) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Client, std.sys.Random, std.sys.Clock } {
     let rid = ctx.route_id()
 
     // --- SAML 2.0 Admin SPs & Certs + Outbound SSO ---
@@ -179,7 +179,11 @@ pub fn handle_federation_route(
             p.email.clone(),
             p.roles.clone(),
         )
-        let signed = vaelspire.protocols.sign_saml_response_xml(unsigned, cfg.digest_key.view_of())
+        let active_cert: Option<(str, str, str)> = try { vaelspire.protocols.get_active_saml_cert_key(p.tenant_id.clone())? } catch { _ => Option.None }
+        let signed = match active_cert {
+            .Some((alg, cert_pem, key_pem)) => try { vaelspire.protocols.sign_saml_xml_with_x509(unsigned.clone(), key_pem, cert_pem, alg)? } catch { _ => vaelspire.protocols.sign_saml_response_xml(unsigned, cfg.digest_key.view_of()) },
+            .None => vaelspire.protocols.sign_saml_response_xml(unsigned, cfg.digest_key.view_of()),
+        }
         let b64 = std.enc.base64_str(std.bytes.of_str(signed.clone()).view_of(), .Standard)
         let mode = ctx.query("format") ?? json_str_or(body, "format", "json")
         if mode == "html" {
@@ -212,7 +216,15 @@ pub fn handle_federation_route(
             let dec = try { std.enc.base64_decode_vec_with(std.bytes.of_str(b64), .Standard, .Strict)? } catch { _ => return json_err(400u16, "invalid base64 SAMLResponse") }
             try { std.bytes.Bytes.from_vec(dec).to_str()? } catch { _ => return json_err(400u16, "invalid utf8 SAMLResponse") }
         }
-        let (aid, _iss, subject_email) = try { vaelspire.protocols.verify_saml_response_xml(xml, cfg.digest_key.view_of())? } catch { e => return core_err_resp(e) }
+        let (aid, _iss, subject_email) = if xml.contains("<ds:SignedInfo") {
+            let active_cert: Option<(str, str, str)> = try { vaelspire.protocols.get_active_saml_cert_key(tid.clone())? } catch { _ => Option.None }
+            match active_cert {
+                .Some((_, cert_pem, _)) => try { vaelspire.protocols.verify_saml_xml_with_x509(xml, cert_pem)? } catch { e => return core_err_resp(e) },
+                .None => return json_err(400u16, "no active X.509 cert configured for XMLDSig verification"),
+            }
+        } else {
+            try { vaelspire.protocols.verify_saml_response_xml(xml, cfg.digest_key.view_of())? } catch { e => return core_err_resp(e) }
+        }
         try { vaelspire.core.check_and_record_replay(tid.clone(), "saml:${aid}", now + 3600u64, now)? } catch { e => return core_err_resp(e) }
         return issue_federated_session(tid, subject_email, cfg, now)
     }
@@ -307,7 +319,35 @@ pub fn handle_federation_route(
             return json_err(403u16, "required permission missing for outpost")
         }
         let rest = ctx.param_named("rest") ?? ""
+        if rest.is_empty() {
+            let full_target = ctx.path()
+            let marker = "/outpost/${slug}/"
+            let m_opt: Option<u64> = try { Option.Some(full_target.find(marker.clone())?) } catch { _ => Option.None }
+            if m_opt is .Some(m_idx) {
+                rest = "${full_target[(m_idx + marker.len())..full_target.len()]}"
+            }
+        }
         let clean_rest = vaelspire.core.normalize_http_path("/${rest}")
+        let roles_csv = std.text.join(p.roles.clone(), ",")
+        let proxied_live = proxy_outpost_request(
+            ctx.req.head.method,
+            app.upstream_url.clone(),
+            clean_rest.clone(),
+            body,
+            p.user_id.clone(),
+            p.email.clone(),
+            p.tenant_id.clone(),
+            roles_csv,
+            cfg.allow_private_outbound,
+        )
+        if proxied_live is .Some((up_status, up_ct, up_body)) {
+            return neotales.web.Reply.bytes(up_status, std.bytes.of_str(up_body))
+                .with_content_type(up_ct)
+                .with_added_header("X-Vaelspire-User", p.user_id)
+                .with_added_header("X-Vaelspire-Email", p.email)
+                .with_added_header("X-Vaelspire-Tenant", p.tenant_id)
+                .into_response()
+        }
         let out = std.bytes.Bytes.new()
         out.push_str("{\"proxied\":true,\"slug\":")
         std.json.push_str(mut out, app.slug)

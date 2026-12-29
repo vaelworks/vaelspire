@@ -10,5 +10,6 @@ Workspace {
         Grant { via: ["neotales.auth", "neotales.crypto"], caps: [.Random] }
         Grant { via: ["neotales.web", "neotales.resilience"], caps: [.Clock, .Random] }
         Grant { via: ["neotales.web", "neotales.retry"], caps: [.Clock, .Random] }
+        Grant { via: ["neotales.db.mysql", "neotales.mysql"], caps: [.Clock, .Fs, .Net, .Random] }
     ]
 }

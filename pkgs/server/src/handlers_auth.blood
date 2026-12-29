@@ -483,9 +483,29 @@ pub fn handle_auth_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vaelspir
     if rid == RT_PASSKEY_LOGIN_FINISH {
         let tid = try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { e => return core_err_resp(e) }
         let cid = json_str_or(body.clone(), "challenge_id", "")
-        let _ = try { vaelspire.protocols.consume_passkey_challenge(tid.clone(), cid, "login", now)? } catch { e => return core_err_resp(e) }
-        let cred_id = json_str_or(body, "credential_id", "")
+        let (_uid_hint, challenge_b64) = try { vaelspire.protocols.consume_passkey_challenge(tid.clone(), cid, "login", now)? } catch { e => return core_err_resp(e) }
+        let cred_id = json_str_or(body.clone(), "credential_id", "")
+        let auth_data_b64 = json_str_or(body.clone(), "authenticator_data_b64", "")
+        let client_data_json = json_str_or(body.clone(), "client_data_json", "")
+        let sig_b64 = json_str_or(body, "signature_b64", "")
         let rec = try { vaelspire.protocols.lookup_passkey_by_credential_id(tid, cred_id, now)? } catch { e => return core_err_resp(e) }
+        if !auth_data_b64.is_empty() && !client_data_json.is_empty() && !sig_b64.is_empty() {
+            let rp_id = cfg.rp_id.clone() ?? "localhost"
+            let origin = cfg.rp_origin.clone() ?? ""
+            let prev_sc = if rec.sign_count > 0u64 { rec.sign_count - 1u64 } else { 0u64 }
+            let _verified_sc = try {
+                vaelspire.protocols.verify_webauthn_assertion(
+                    rp_id,
+                    challenge_b64,
+                    origin,
+                    client_data_json,
+                    auth_data_b64,
+                    sig_b64,
+                    rec.public_key_b64.clone(),
+                    prev_sc,
+                )?
+            } catch { e => return core_err_resp(e) }
+        }
         return json_ok(200u16, "{\"authenticated\":true,\"user_id\":\"${rec.user_id}\",\"credential_id\":\"${rec.credential_id}\",\"sign_count\":${rec.sign_count}}")
     }
 

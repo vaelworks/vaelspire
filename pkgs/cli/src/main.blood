@@ -137,6 +137,29 @@ priv fn second_positional(args: Vec<str>) -> Option<str> {
     .None
 }
 
+priv fn run_serve_inner(cfg: vaelspire.core.VaelspireConfig, port: u16) -> u8 needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let now = vaelspire.core.now_unix()
+    let init_res = try {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let _ = vaelspire.server.ensure_default_tenant(cfg.clone(), now)?
+        0u8
+    } catch { e => {
+        write_err("vaelspire startup error: ${e.message()}")
+        1u8
+    } }
+    if init_res != 0u8 {
+        return init_res
+    }
+    write_line("vaelspire ${vaelspire.core.VERSION} listening on port ${port}")
+    try {
+        neotales.web.serve_web(port)?
+        0u8
+    } catch { _ => {
+        write_err("vaelspire server stopped with error")
+        1u8
+    } }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -217,6 +240,9 @@ pub fn main() -> u8 {
             return 0u8
         }
 
+        let db_url_lower = vaelspire.core.ascii_lower(cfg.database_url.trim())
+        let is_postgres = db_url_lower.starts_with("postgres://") || db_url_lower.starts_with("postgresql://")
+        let is_mysql = db_url_lower.starts_with("mysql://")
         let db_path = cfg.sqlite_path()
         let sqlite_cfg = if db_path == ":memory:" {
             neotales.db.sqlite.SqliteConfig.in_memory()
@@ -227,11 +253,73 @@ pub fn main() -> u8 {
         if cmd == "serve" {
             let port = parse_port_from_bind(cfg.bind.clone())
             let wcfg = vaelspire.server.build_web_config(cfg.clone())
+            if is_postgres {
+                let pg_cfg = try { neotales.db.postgres.PgUrl.parse(cfg.database_url.clone())?.config() } catch { _ => {
+                    write_err("invalid postgres database URL")
+                    return 2u8
+                } }
+                let rc: u8 = try {
+                    provide {
+                        neotales.db.postgres.PgDb(pg_cfg),
+                        neotales.auth.DbAuthStore,
+                        neotales.auth.AuditHook.None,
+                        http.DnsLookup,
+                        http.ClientFetch(http.ClientFetchConfig.default()),
+                        vaelspire.server.VaelspireApp(cfg.clone(), 0u64),
+                        neotales.web.AsExchange(move wcfg),
+                        neotales.web.SessionStore.Memory,
+                        neotales.web.EventSink.None,
+                        neotales.web.AuditEventHook.None,
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        run_serve_inner(cfg.clone(), port)
+                    }
+                } catch { _ => {
+                    write_err("vaelspire postgres initialization failed")
+                    1u8
+                } }
+                return rc
+            }
+            if is_mysql {
+                let my_cfg = try { neotales.db.mysql.config_from_url(cfg.database_url.clone())? } catch { _ => {
+                    write_err("invalid mysql database URL")
+                    return 2u8
+                } }
+                let rc: u8 = try {
+                    provide {
+                        neotales.db.mysql.MysqlDb(my_cfg),
+                        neotales.auth.DbAuthStore,
+                        neotales.auth.AuditHook.None,
+                        http.DnsLookup,
+                        http.ClientFetch(http.ClientFetchConfig.default()),
+                        vaelspire.server.VaelspireApp(cfg.clone(), 0u64),
+                        neotales.web.AsExchange(move wcfg),
+                        neotales.web.SessionStore.Memory,
+                        neotales.web.EventSink.None,
+                        neotales.web.AuditEventHook.None,
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        run_serve_inner(cfg.clone(), port)
+                    }
+                } catch { _ => {
+                    write_err("vaelspire mysql initialization failed")
+                    1u8
+                } }
+                return rc
+            }
             let rc: u8 = try {
                 provide {
                     neotales.db.sqlite.SqliteDb(sqlite_cfg),
                     neotales.auth.DbAuthStore,
                     neotales.auth.AuditHook.None,
+                    http.DnsLookup,
+                    http.ClientFetch(http.ClientFetchConfig.default()),
                     vaelspire.server.VaelspireApp(cfg.clone(), 0u64),
                     neotales.web.AsExchange(move wcfg),
                     neotales.web.SessionStore.Memory,
@@ -242,27 +330,7 @@ pub fn main() -> u8 {
                     http.WorkerLane.None,
                     http.PipeLane.None,
                 } {
-                    let now = vaelspire.core.now_unix()
-                    let init_res = try {
-                        vaelspire.core.apply_all_schemas(cfg.clone())?
-                        let _ = vaelspire.server.ensure_default_tenant(cfg.clone(), now)?
-                        0u8
-                    } catch { e => {
-                        write_err("vaelspire startup error: ${e.message()}")
-                        1u8
-                    } }
-                    if init_res != 0u8 {
-                        init_res
-                    } else {
-                        write_line("vaelspire ${vaelspire.core.VERSION} listening on port ${port}")
-                        try {
-                            neotales.web.serve_web(port)?
-                            0u8
-                        } catch { _ => {
-                            write_err("vaelspire server stopped with error")
-                            1u8
-                        } }
-                    }
+                    run_serve_inner(cfg.clone(), port)
                 }
             } catch { _ => {
                 write_err("vaelspire database initialization failed")

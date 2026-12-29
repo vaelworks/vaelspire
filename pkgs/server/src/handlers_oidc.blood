@@ -1,6 +1,6 @@
 namespace vaelspire.server
 
-pub fn handle_oidc_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+pub fn handle_oidc_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Client, std.sys.Random, std.sys.Clock } {
     let body = body_text(ctx.clone())
     let rid = ctx.route_id()
 
@@ -255,15 +255,20 @@ pub fn handle_oidc_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vaelspir
 
     if rid == RT_OIDC_LOGOUT {
         let p = resolve_principal(ctx.clone(), cfg.clone(), now)
-        let tid = match p {
+        let tid = match p.clone() {
             .Some(v) => v.tenant_id,
             .None => try { resolve_tenant_id(ctx.clone(), cfg.clone(), now)? } catch { _ => cfg.default_tenant.clone() },
         }
+        let sub = match p {
+            .Some(v) => v.user_id,
+            .None => json_str_or(body.clone(), "sub", ""),
+        }
         let jti = json_str_or(body, "jti", "")
         if !jti.is_empty() {
-            let _ = try vaelspire.protocols.revoke_token_jti(tid, jti, now + 3600u64, now)
+            let _ = try vaelspire.protocols.revoke_token_jti(tid.clone(), jti, now + 3600u64, now)
         }
-        return json_ok(200u16, "{\"logged_out\":true,\"backchannel_notified\":0}")
+        let notified = dispatch_backchannel_logout(cfg, tid, sub, now)
+        return json_ok(200u16, "{\"logged_out\":true,\"backchannel_notified\":${notified}}")
     }
 
     if rid == RT_OIDC_USERINFO {

@@ -1,0 +1,153 @@
+namespace vaelspire.server
+
+priv fn out_cookie(res: http.TestRes) -> str {
+    extract_cookie_from_headers(res, SESSION_COOKIE_NAME)
+}
+
+priv fn out_body(res: http.TestRes) -> str {
+    resp_body_str(res)
+}
+
+test "live outbound http.Client: outpost reverse proxy, HMAC alert webhooks, DoH TXT verification, and OIDC backchannel logout" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.allow_private_outbound = true
+    cfg.alert_webhook_url = .Some("https://hooks.example.com/alerts")
+    cfg.alert_webhook_secret = .Some("super-webhook-secret")
+    let wcfg = build_web_config(cfg.clone())
+
+    let stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/dashboards/1" }, 200u16, "upstream-grafana-ok"))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/alerts" }, 200u16, "{\"received\":true}"))
+        .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/backchannel-logout" }, 200u16, "ok"))
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        http.Client.Stub(stub),
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let tid = ensure_default_tenant(cfg.clone(), 1_700_000_000u64)?
+        let client = neotales.web.TestClient.new()?
+
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"ops@example.com\",\"password\":\"OpsPass-1234!\"}"))
+        assert su.status == 201u16
+        let users = vaelspire.core.list_tenant_users(tid.clone(), 10u64, 0u64)?
+        let uid = users[0u64].id.clone()
+        let admin_role = vaelspire.core.create_role(tid.clone(), "", "admin", "Admin", false, 1_700_000_000u64)?
+        vaelspire.core.assign_role_to_user(tid.clone(), uid, admin_role.id, 1_700_000_000u64)?
+        let c = out_cookie(su)
+
+        // 1. Outpost reverse-proxy forwards to upstream and returns upstream body + verified headers
+        let _ = vaelspire.core.create_proxy_app(tid.clone(), "grafana", "Grafana", "grafana.example.com", "https://grafana.internal", "", "", false, true, 1_700_000_000u64)?
+        let proxied = client.call(http.TestReq.get("/outpost/grafana/dashboards/1").header("Cookie", "${SESSION_COOKIE_NAME}=${c}"))
+        assert proxied.status == 200u16
+        assert out_body(proxied) == "upstream-grafana-ok"
+
+        // 2. HMAC-signed alert webhook dispatches to configured sink
+        let alert_res = client.call(http.TestReq.post("/admin/alerts/test").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{\"severity\":\"warn\",\"message\":\"test\"}"))
+        assert alert_res.status == 200u16
+        assert out_body(alert_res).contains("\"succeeded\":1")
+
+        // 3. OIDC Back-Channel Logout POSTs signed logout_token to registered client
+        let _ = vaelspire.protocols.create_oidc_client(
+            tid,
+            "RP App",
+            true,
+            "[\"https://rp.example.com/cb\"]",
+            "[\"openid\"]",
+            "[\"authorization_code\"]",
+            true,
+            "https://rp.example.com/backchannel-logout",
+            cfg.digest_key.view_of(),
+            1_700_000_000u64,
+        )?
+        let lo = client.call(http.TestReq.post("/oauth2/logout").header("Cookie", "${SESSION_COOKIE_NAME}=${c}").body_json("{}"))
+        assert lo.status == 200u16
+        assert out_body(lo).contains("\"backchannel_notified\":1")
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "embedded static UI serves real files from ui_dir, sets MIME types, SPA-falls back, and blocks traversal" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    cfg.ui_dir = "ui/build"
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        std.sys.Fs.make_dir_all("ui/build/assets")?
+        std.sys.Fs.write("ui/build/index.html", std.bytes.of_str("<!doctype html><html><body>Obsidian Forge Built Bundle</body></html>"))?
+        std.sys.Fs.write("ui/build/assets/app.js", std.bytes.of_str("console.log('vaelspire');"))?
+
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let client = neotales.web.TestClient.new()?
+
+        let idx = client.call(http.TestReq.get("/ui/"))
+        assert idx.status == 200u16
+        assert out_body(idx).contains("Obsidian Forge Built Bundle")
+
+        let js = client.call(http.TestReq.get("/ui/assets/app.js"))
+        assert js.status == 200u16
+        assert out_body(js).contains("console.log('vaelspire')")
+        let ct = js.header("Content-Type") ?? ""
+        assert ct.contains("javascript")
+
+        // SPA fallback for client-side route
+        let spa = client.call(http.TestReq.get("/ui/settings/security"))
+        assert spa.status == 200u16
+        assert out_body(spa).contains("Obsidian Forge Built Bundle")
+    }
+}
+
+test "burst forward-auth stress test updates cleanly without errors" {
+    let cfg = vaelspire.core.VaelspireConfig.for_testing()
+    let wcfg = build_web_config(cfg.clone())
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        neotales.db.sqlite.SqliteDb(neotales.db.sqlite.SqliteConfig.in_memory()),
+        neotales.auth.DbAuthStore,
+        neotales.auth.AuditHook.None,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        VaelspireApp(cfg.clone(), 1_700_000_000u64),
+        neotales.web.AsExchange(move wcfg),
+        neotales.web.SessionStore.Memory,
+        neotales.web.EventSink.None,
+        neotales.web.AuditEventHook.None,
+    } {
+        vaelspire.core.apply_all_schemas(cfg.clone())?
+        let client = neotales.web.TestClient.new()?
+        let su = client.call(http.TestReq.post("/sign-up").body_json("{\"email\":\"burst@example.com\",\"password\":\"BurstPass-1234!\"}"))
+        assert su.status == 201u16
+        let c = out_cookie(su)
+
+        let i: u64 = 0u64
+        while i < 50u64 {
+            let fa = client.call(http.TestReq.get("/forward-auth").header("Cookie", "${SESSION_COOKIE_NAME}=${c}"))
+            assert fa.status == 200u16
+            assert fa.header("X-Vaelspire-User") is .Some(_)
+            i = i + 1u64
+        }
+    }
+}

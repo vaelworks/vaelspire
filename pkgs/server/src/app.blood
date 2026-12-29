@@ -239,7 +239,7 @@ pub fn register_vaelspire_routes(mut router: neotales.web.WebRouter, cfg: vaelsp
     }
 }
 
-pub layer VaelspireApp(cfg: vaelspire.core.VaelspireConfig, fixed_now: u64): neotales.web.WebApp needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, std.sys.Random, std.sys.Clock } {
+pub layer VaelspireApp(cfg: vaelspire.core.VaelspireConfig, fixed_now: u64): neotales.web.WebApp needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn register(mut router: neotales.web.WebRouter) {
         register_vaelspire_routes(mut router, cfg.clone())
     }

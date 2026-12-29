@@ -8,6 +8,8 @@ Package {
         Dep { name: "neotales.auth", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/auth" }, caps: [.Random, .Clock] }
         Dep { name: "neotales.db", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/db/api" } }
         Dep { name: "neotales.db.sqlite", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/db/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "neotales.db.postgres", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/db/postgres" }, caps: [.Net, .Random] }
+        Dep { name: "neotales.db.mysql", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/db/mysql" }, caps: [.Net, .Random, .Clock, .Fs] }
         Dep { name: "neotales.web", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

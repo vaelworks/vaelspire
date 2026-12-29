@@ -8,6 +8,7 @@ Package {
         Dep { name: "neotales.db", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/db/api" } }
         Dep { name: "neotales.db.sqlite", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/db/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "neotales.uuid", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/uuid" }, caps: [.Random, .Clock] }
+        Dep { name: "neotales.x509", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/x509" }, caps: [.Random] }
     ]
     caps: [.Random, .Clock, .Fs, .Env, .Net, .Process, .Scheduler, .Stdio]
     test_caps: [.Random, .Clock, .Fs, .Env, .Net, .Process, .Scheduler, .Stdio]

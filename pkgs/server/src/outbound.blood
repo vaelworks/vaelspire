@@ -1,0 +1,241 @@
+namespace vaelspire.server
+
+// Live outbound HTTP transport (via Blood's `http.Client` service seam) and
+// bounded, symlink-safe static UI asset serving (via `std.sys.Fs`).
+
+pub const MAX_OUTBOUND_BYTES: u64 = 2_097_152u64
+pub const MAX_UI_ASSET_BYTES: u64 = 10_485_760u64
+
+pub fn outbound_http_request(
+    method: http.Method,
+    url: str,
+    headers: Vec<(str, str)>,
+    body_str: str,
+    allow_private: bool,
+) -> (u16, str, str) needs { http.Client } fails { vaelspire.core.CoreError } {
+    vaelspire.core.validate_outbound_url(url.clone(), allow_private, allow_private)?
+    let timeout = http.ClientTimeout {
+        connect_ms: 5000u64,
+        headers_ms: 10000u64,
+        total_ms: 15000u64,
+        idle_ms: 5000u64,
+    }
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(MAX_OUTBOUND_BYTES)
+    if !body_str.is_empty() {
+        req = req.with_text_body(body_str)
+    }
+    for kv in headers.view_of() {
+        req = try { req.with_header(kv.0.clone(), kv.1.clone())? } catch { _ => fail .InvalidInput("invalid outbound header") }
+    }
+    let resp = try { http.Client.execute(req)? } catch { _ => fail .External("outbound HTTP request failed") }
+    let ct = resp.headers.get("content-type") ?? "application/octet-stream"
+    let resp_body = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => "" }
+    (resp.status, ct, resp_body)
+}
+
+/// Dispatches an HMAC-SHA256 signed alert payload to configured webhook sinks.
+/// Returns `(succeeded, failed)`.
+pub fn dispatch_alert_webhooks(
+    cfg: vaelspire.core.VaelspireConfig,
+    severity: str,
+    message: str,
+    now: u64,
+) -> (u64, u64) needs { http.Client } {
+    let payload_b = std.bytes.Bytes.new()
+    payload_b.push_str("{\"service\":\"vaelspire\",\"severity\":")
+    std.json.push_str(mut payload_b, severity)
+    payload_b.push_str(",\"message\":")
+    std.json.push_str(mut payload_b, message)
+    payload_b.push_str(",\"timestamp\":")
+    payload_b.push_u64(now)
+    payload_b.push_str("}")
+    let payload = try { payload_b.to_str()? } catch { _ => "{}" }
+
+    let sig_hdr = match cfg.alert_webhook_secret.clone() {
+        .Some(sec) => {
+            let dig = vaelspire.core.keyed_digest_hex(std.bytes.of_str(sec).view_of(), "vs.alert.webhook", payload.clone())
+            "sha256=${dig}"
+        }
+        .None => "",
+    }
+
+    let ok: u64 = 0u64
+    let bad: u64 = 0u64
+    let urls: Vec<str> = []
+    if cfg.alert_webhook_url is .Some(u) && !u.trim().is_empty() { urls.push(u.trim()) }
+    if cfg.alert_slack_url is .Some(u) && !u.trim().is_empty() { urls.push(u.trim()) }
+    if cfg.alert_discord_url is .Some(u) && !u.trim().is_empty() { urls.push(u.trim()) }
+    if cfg.alert_ntfy_url is .Some(u) && !u.trim().is_empty() { urls.push(u.trim()) }
+
+    for target in urls.view_of() {
+        let hdrs: Vec<(str, str)> = [("Content-Type", "application/json")]
+        if !sig_hdr.is_empty() {
+            hdrs.push(("X-Vaelspire-Signature", sig_hdr.clone()))
+        }
+        let res = try outbound_http_request(.Post, target.clone(), hdrs, payload.clone(), cfg.allow_private_outbound)
+        match res {
+            .Ok((status, _, _)) => {
+                if status >= 200u16 && status < 300u16 {
+                    ok = ok + 1u64
+                } else {
+                    bad = bad + 1u64
+                }
+            }
+            .Err(_) => { bad = bad + 1u64 }
+        }
+    }
+    (ok, bad)
+}
+
+/// Queries a DNS-over-HTTPS (JSON) endpoint for `_vaelspire.<domain>` TXT records
+/// and checks whether `expected_token` is present.
+pub fn verify_domain_txt_via_doh(
+    doh_url: str,
+    domain: str,
+    expected_token: str,
+    allow_private: bool,
+) -> bool needs { http.Client } fails { vaelspire.core.CoreError } {
+    let sep: str = if doh_url.contains("?") { "&" } else { "?" }
+    let url = "${doh_url}${sep}name=_vaelspire.${domain}&type=TXT"
+    let (status, _ct, body) = outbound_http_request(.Get, url, [("Accept", "application/dns-json")], "", allow_private)?
+    if status < 200u16 || status >= 300u16 {
+        return false
+    }
+    body.contains(expected_token)
+}
+
+/// Sends OIDC Back-Channel Logout POSTs (`logout_token=<jwt>`) to every tenant OIDC client
+/// that has a registered `backchannel_logout_uri`. Returns count of notified clients.
+pub fn dispatch_backchannel_logout(
+    cfg: vaelspire.core.VaelspireConfig,
+    tenant_id: str,
+    subject: str,
+    now: u64,
+) -> u64 needs { neotales.db.Db, http.Client, std.sys.Random, std.sys.Clock } {
+    let clients = try { vaelspire.protocols.list_oidc_clients(tenant_id.clone())? } catch { _ => return 0u64 }
+    let sk = try { vaelspire.protocols.derive_oidc_signing_key(cfg.digest_key.view_of(), cfg.oidc_signing_alg)? } catch { _ => return 0u64 }
+    let notified: u64 = 0u64
+    for c in clients.view_of() {
+        if c.backchannel_logout_uri.trim().is_empty() {
+            continue
+        }
+        let jti = try { vaelspire.core.new_id()? } catch { _ => "bcl" }
+        let at_in = neotales.auth.oidc.AccessTokenInput {
+            issuer: cfg.effective_oidc_issuer(),
+            subject: subject.clone(),
+            client_id: c.client_id.clone(),
+            scope: "backchannel_logout",
+            email: .None,
+            tenant_id: .Some(tenant_id.clone()),
+            now,
+            ttl_secs: 120u64,
+            jti,
+        }
+        let tok = try { neotales.auth.oidc.sign_access_token(sk.clone(), at_in)? } catch { _ => continue }
+        let form = "logout_token=${tok}"
+        let res = try outbound_http_request(
+            .Post,
+            c.backchannel_logout_uri.clone(),
+            [("Content-Type", "application/x-www-form-urlencoded")],
+            form,
+            cfg.allow_private_outbound,
+        )
+        if res is .Ok((st, _, _)) && st >= 200u16 && st < 300u16 {
+            notified = notified + 1u64
+        }
+    }
+    notified
+}
+
+/// Forwards an authenticated outpost request to `upstream_base + clean_rest` via `http.Client`,
+/// stripping any spoofed incoming identity headers and injecting verified `X-Vaelspire-*` headers.
+pub fn proxy_outpost_request(
+    method: http.Method,
+    upstream_base: str,
+    clean_rest: str,
+    body_str: str,
+    user_id: str,
+    email: str,
+    tenant_id: str,
+    roles_csv: str,
+    allow_private: bool,
+) -> Option<(u16, str, str)> needs { http.Client } {
+    let base = vaelspire.core.strip_trailing_slash(upstream_base)
+    let target = "${base}${clean_rest}"
+    let hdrs: Vec<(str, str)> = [
+        ("X-Vaelspire-User", user_id.clone()),
+        ("X-Vaelspire-Email", email.clone()),
+        ("X-Vaelspire-Tenant", tenant_id.clone()),
+        ("X-Vaelspire-Roles", roles_csv.clone()),
+    ]
+    match (try outbound_http_request(method, target, hdrs, body_str, allow_private)) {
+        .Ok(triple) => Option.Some(triple),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn mime_for_path(path: str) -> str {
+    let lower = vaelspire.core.ascii_lower(path)
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if lower.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lower.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".ico") { return "image/x-icon" }
+    if lower.ends_with(".wasm") { return "application/wasm" }
+    if lower.ends_with(".woff2") { return "font/woff2" }
+    "application/octet-stream"
+}
+
+/// Serves a static UI asset from `ui_dir` (e.g. `ui/build`) using bounded, symlink-safe
+/// `std.sys.Fs.read_regular_bounded_nofollow`, falling back to `index.html` for SPA routes
+/// and to the embedded Obsidian Forge console shell when `ui_dir` is not built on disk.
+pub fn serve_ui_static_file(ui_dir: str, raw_req_path: str) -> http.Response needs { std.sys.Fs } {
+    if raw_req_path.contains("..") || raw_req_path.contains("\\") {
+        return json_err(400u16, "invalid asset path")
+    }
+    let clean = raw_req_path.trim()
+    while clean.starts_with("/") {
+        clean = "${clean[1u64..clean.len()]}"
+    }
+    let rel = if clean.is_empty() { "index.html" } else { clean }
+    let base = vaelspire.core.strip_trailing_slash(ui_dir)
+    if !base.is_empty() {
+        let full = "${base}/${rel}"
+        let loaded: Option<Vec<u8>> = try {
+            let b = std.sys.Fs.read_regular_bounded_nofollow(full, MAX_UI_ASSET_BYTES)?
+            let v: Vec<u8> = []
+            for byte_val in b.view_of() { v.push(byte_val) }
+            Option.Some(v)
+        } catch { _ => Option.None }
+        if loaded is .Some(raw_bytes) {
+            return neotales.web.Reply.bytes(200u16, move raw_bytes)
+                .with_content_type(mime_for_path(rel))
+                .with_added_header("Cache-Control", if rel == "index.html" { "no-cache" } else { "public, max-age=31536000, immutable" })
+                .into_response()
+        }
+        // SPA fallback to index.html for client-side routes without an extension
+        if !rel.contains(".") {
+            let idx_full = "${base}/index.html"
+            let idx_loaded: Option<Vec<u8>> = try {
+                let b = std.sys.Fs.read_regular_bounded_nofollow(idx_full, MAX_UI_ASSET_BYTES)?
+                let v: Vec<u8> = []
+                for byte_val in b.view_of() { v.push(byte_val) }
+                Option.Some(v)
+            } catch { _ => Option.None }
+            if idx_loaded is .Some(idx_bytes) {
+                return neotales.web.Reply.bytes(200u16, move idx_bytes)
+                    .with_content_type("text/html; charset=utf-8")
+                    .with_added_header("Cache-Control", "no-cache")
+                    .into_response()
+            }
+        }
+    }
+    let fallback_html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Vaelspire — Obsidian Forge</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><div id=\"app\" data-vaelspire-ui=\"obsidian-forge\" data-ui-config=\"/ui-config.json\"><h1>Vaelspire Console</h1></div></body></html>"
+    neotales.web.Reply.bytes(200u16, std.bytes.of_str(fallback_html))
+        .with_content_type("text/html; charset=utf-8")
+        .into_response()
+}
