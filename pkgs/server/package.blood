@@ -4,11 +4,11 @@ Package {
     deps: [
         Dep { name: "vaelspire.core", caps: [.Random, .Clock, .Fs, .Env, .Net, .Process, .Scheduler, .Stdio] }
         Dep { name: "vaelspire.protocols", caps: [.Random, .Clock, .Fs, .Env, .Net, .Process, .Scheduler, .Stdio] }
-        Dep { name: "neotales.auth", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/auth" }, caps: [.Random, .Clock] }
-        Dep { name: "neotales.auth.oidc", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/auth/oidc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "neotales.db", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/db/api" } }
-        Dep { name: "neotales.db.sqlite", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/db/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "neotales.web", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "neotales.auth", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/auth" }, caps: [.Random, .Clock] }
+        Dep { name: "neotales.auth.oidc", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/auth/oidc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "neotales.db", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/db/api" } }
+        Dep { name: "neotales.db.sqlite", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/db/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "neotales.web", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     caps: [.Random, .Clock, .Fs, .Env, .Net, .Process, .Scheduler, .Stdio]

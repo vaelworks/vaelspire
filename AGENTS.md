@@ -10,7 +10,7 @@ The legacy Rust implementation is preserved in the `archive/rust` git tag.
 - `pkgs/server` — `vaelspire.server`: `VaelspireApp` (`neotales.web.WebApp` layer), relocatable route groups (`auth_prefix`, `oidc_prefix`, `api_prefix`, `ui_prefix`), `/ui-config.json`, `/forward-auth`, and zero-socket `TestClient` integration tests.
 - `pkgs/cli` — `vaelspire.cli`: the `vaelspire` CLI binary (`vaelspire.cli.main`).
 - `pkgs/e2e` — `vaelspire.e2e`: standalone prebuilt cross-platform E2E binary (`vaelspire.e2e.main`) executed natively on Linux, macOS, and Windows runners without compiler toolchains.
-- `package.lock` — pinned Blood package dependencies from `github:neotales/blood@v0.0.2` (no git submodules).
+- `package.lock` — pinned Blood package dependencies from `github:neotales/blood@v0.0.5` (no git submodules).
 - `ui/` — Obsidian Forge SvelteKit 3 + Vite 8 + TypeScript 6 console UI.
 
 ## Blood skill required

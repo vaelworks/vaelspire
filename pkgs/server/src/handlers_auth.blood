@@ -360,7 +360,19 @@ pub fn handle_auth_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.Vaelspir
         let name = json_str_or(body.clone(), "name", "default-key")
         let prefix = json_str_or(body.clone(), "prefix", "vsk")
         let ttl = json_u64_or(body, "ttl_secs", 0u64)
-        let (summary, presented) = try { eng.create_api_key(p.tenant_id, p.user_id, "", name, prefix, [], ttl, now)? } catch { e => return auth_err_resp(e) }
+        let (summary, presented) = try {
+            eng.create_api_key_for(
+                neotales.auth.ApiKeyRequest {
+                    tenant_id: p.tenant_id,
+                    owner: .User(p.user_id),
+                    name,
+                    prefix,
+                    scopes: [],
+                    ttl_secs: ttl,
+                },
+                now,
+            )?
+        } catch { e => return auth_err_resp(e) }
         let out = std.bytes.Bytes.new()
         out.push_str("{\"id\":")
         std.json.push_str(mut out, summary.id)
