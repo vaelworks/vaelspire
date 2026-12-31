@@ -1,26 +1,7 @@
 namespace vaelspire.protocols
 
-// Real X.509 certificate generation, parsing, Exclusive C14N canonicalization,
-// and XMLDSig Ed25519 / ECDSA P-256 / P-384 signing & verification built on `neotales.x509`.
-
-/// Converts a Unix timestamp to a `neotales.x509.UtcTime` (year/month/day/h/m/s).
-pub fn unix_to_utc_time(ts: u64) -> neotales.x509.UtcTime {
-    let secs_in_day = ts % 86400u64
-    let hour = (secs_in_day / 3600u64).to_u8()
-    let minute = ((secs_in_day % 3600u64) / 60u64).to_u8()
-    let second = (secs_in_day % 60u64).to_u8()
-    let z: i64 = (ts / 86400u64).to_i64() + 719468i64
-    let era: i64 = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
-    let doe: i64 = z - era * 146097i64
-    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
-    let y: i64 = yoe + era * 400i64
-    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
-    let mp: i64 = (5i64 * doy + 2i64) / 153i64
-    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
-    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
-    let year: i32 = (if m <= 2i64 { y + 1i64 } else { y }).to_i32()
-    neotales.x509.UtcTime { year, month: m.to_u8(), day: d.to_u8(), hour, minute, second }
-}
+// X.509 certificate issuance/parsing (`neotales.x509`) and W3C Exclusive C14N
+// enveloped XMLDSig signing & verification (`neotales.xmldsig`) for SAML 2.0.
 
 /// Generates a real self-signed X.509 certificate and PKCS#8 private key PEM
 /// using `neotales.x509` across Ed25519, ECDSA P-256 (ES256), and ECDSA P-384 (ES384).
@@ -41,60 +22,34 @@ pub fn generate_x509_saml_keypair(
     let dn = neotales.x509.DistinguishedName.new()
         .common_name(if common_name.trim().is_empty() { "Vaelspire SAML IdP" } else { common_name.trim() })
         .organization("Vaelspire")
-    let nb = unix_to_utc_time(if now > 60u64 { now - 60u64 } else { 1_700_000_000u64 })
-    let na = unix_to_utc_time((if now > 0u64 { now } else { 1_700_000_000u64 }) + ttl_secs)
-    let val = try { neotales.x509.Validity.new(nb, na)? } catch { _ => fail .Crypto("invalid certificate validity") }
+    let nb = if now > 60u64 { now - 60u64 } else { 1_700_000_000u64 }
+    let na = (if now > 0u64 { now } else { 1_700_000_000u64 }) + ttl_secs
+    let val = try { neotales.x509.Validity.from_unix(nb, na)? } catch { _ => fail .Crypto("invalid certificate validity") }
     let cert = try { neotales.x509.CertificateBuilder.new(dn, val).self_sign(key.clone())? } catch { _ => fail .Crypto("X.509 self-sign failed") }
     let cert_pem = cert.to_pem()
     let key_pem = try { key.to_pkcs8_pem()? } catch { _ => fail .Crypto("PKCS#8 PEM encoding failed") }
-    let der = cert.to_der()
-    let fp = std.enc.hex_str(std.crypto.sha256(der.view_of()))
+    let fp = cert.fingerprint_sha256_hex()
     (cert_pem, key_pem, fp)
 }
 
 /// Parses an X.509 PEM certificate via `neotales.x509`, returning `(der_base64, sha256_fingerprint_hex)`.
 pub fn parse_x509_cert_pem(cert_pem: str) -> (str, str) fails { vaelspire.core.CoreError } {
     let cert = try { neotales.x509.Certificate.from_pem(cert_pem)? } catch { _ => fail .InvalidInput("invalid X.509 PEM certificate") }
-    let der = cert.to_der()
-    let b64 = std.enc.base64_str(der.view_of(), .Standard)
-    let fp = std.enc.hex_str(std.crypto.sha256(der.view_of()))
-    (b64, fp)
+    (cert.to_der_base64(), cert.fingerprint_sha256_hex())
 }
 
-/// Exclusive XML Canonicalization (exc-c14n) preparation: strips enveloped `<ds:Signature>`,
-/// strips XML comments, and normalizes line endings to LF.
-pub fn exc_c14n_strip_enveloped_signature(xml: str) -> str {
-    let cleaned = xml.replace("\r\n", "\n").replace("\r", "\n")
-    // Strip any enveloped <ds:Signature ...>...</ds:Signature>
-    let sig_start_opt: Option<u64> = try { Option.Some(cleaned.find("<ds:Signature")?) } catch { _ => Option.None }
-    if sig_start_opt is .Some(s_idx) {
-        let end_tag = "</ds:Signature>"
-        let end_opt: Option<u64> = try { Option.Some(cleaned.find(end_tag)?) } catch { _ => Option.None }
-        if end_opt is .Some(e_idx) && e_idx >= s_idx {
-            cleaned = "${cleaned[0u64..s_idx]}${cleaned[(e_idx + end_tag.len())..cleaned.len()]}"
-        }
-    }
-    // Strip XML comments <!-- ... -->
-    while true {
-        let c_start_opt: Option<u64> = try { Option.Some(cleaned.find("<!--")?) } catch { _ => Option.None }
-        let c_start = match c_start_opt {
-            .Some(v) => v,
-            .None => break,
-        }
-        let rest = "${cleaned[c_start..cleaned.len()]}"
-        let c_end_opt: Option<u64> = try { Option.Some(rest.find("-->")?) } catch { _ => Option.None }
-        let c_end = match c_end_opt {
-            .Some(v) => c_start + v + 3u64,
-            .None => break,
-        }
-        cleaned = "${cleaned[0u64..c_start]}${cleaned[c_end..cleaned.len()]}"
-    }
-    cleaned.trim()
+priv fn extract_assertion_id(xml: str) -> str {
+    let aid_marker = "Assertion ID=\""
+    try {
+        let a_idx = xml.find(aid_marker)?
+        let after = "${xml[(a_idx + aid_marker.len())..xml.len()]}"
+        let q = after.find("\"")?
+        "${after[0u64..q]}"
+    } catch { _ => "" }
 }
 
 /// Signs a SAML 2.0 Response XML with a real X.509 private key (Ed25519, ES256, or ES384)
-/// producing a `<ds:Signature>` envelope containing `<ds:SignedInfo>`, `<ds:DigestValue>`,
-/// `<ds:SignatureValue>`, and `<ds:X509Certificate>`.
+/// using `neotales.xmldsig.sign_enveloped` (W3C Exclusive C14N + enveloped `<ds:Signature>`).
 pub fn sign_saml_xml_with_x509(
     xml: str,
     key_pem: str,
@@ -102,27 +57,32 @@ pub fn sign_saml_xml_with_x509(
     algorithm: str,
 ) -> str fails { vaelspire.core.CoreError } {
     let key = try { neotales.x509.PrivateKey.from_pkcs8_pem(key_pem)? } catch { _ => fail .Crypto("invalid SAML signing key PEM") }
-    let (cert_b64, _fp) = parse_x509_cert_pem(cert_pem)?
-    let canon = exc_c14n_strip_enveloped_signature(xml.clone())
-    let digest_b64 = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(canon).view_of()), .Standard)
-    let alg_upper = vaelspire.core.ascii_upper(algorithm.trim())
-    let sig_method = if alg_upper == "ES256" {
-        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
-    } else if alg_upper == "ES384" {
-        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384"
-    } else {
-        "http://www.w3.org/2021/04/xmldsig-more#eddsa-ed25519"
+    let cert = try { neotales.x509.Certificate.from_pem(cert_pem)? } catch { _ => fail .InvalidInput("invalid SAML certificate PEM") }
+    let target_id = extract_assertion_id(xml.clone())
+    if target_id.is_empty() {
+        fail .InvalidInput("SAML XML missing Assertion ID attribute")
     }
-    let signed_info = "<ds:SignedInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"${sig_method}\"/><ds:Reference URI=\"\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>${digest_b64}</ds:DigestValue></ds:Reference></ds:SignedInfo>"
-    let sig_bytes = try { key.sign(std.bytes.of_str(signed_info.clone()).view_of())? } catch { _ => fail .Crypto("XMLDSig signing failed") }
-    let sig_b64 = std.enc.base64_str(sig_bytes.view_of(), .Standard)
-    let ds_block = "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">${signed_info}<ds:SignatureValue>${sig_b64}</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>${cert_b64}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>"
-    xml.replace("</samlp:Response>", "${ds_block}</samlp:Response>")
+    let alg_upper = vaelspire.core.ascii_upper(algorithm.trim())
+    let sig_alg = if alg_upper == "ES256" || alg_upper == "P256" {
+        neotales.xmldsig.SignatureAlgorithm.EcdsaSha256
+    } else if alg_upper == "ES384" || alg_upper == "P384" {
+        neotales.xmldsig.SignatureAlgorithm.EcdsaSha384
+    } else {
+        neotales.xmldsig.SignatureAlgorithm.Ed25519
+    }
+    let dig_alg = if alg_upper == "ES384" || alg_upper == "P384" {
+        neotales.xmldsig.DigestAlgorithm.Sha384
+    } else {
+        neotales.xmldsig.DigestAlgorithm.Sha256
+    }
+    try {
+        neotales.xmldsig.sign_enveloped(xml, target_id, key, Option.Some(cert), sig_alg, dig_alg)?
+    } catch { e => fail .Crypto("XMLDSig signing failed: ${e.describe()}") }
 }
 
-/// Verifies an XMLDSig-signed SAML 2.0 Response against a trusted X.509 certificate PEM.
-/// Enforces XSW defense (strictly 1 Assertion & 1 Signature), canonical SHA-256 DigestValue
-/// verification, and asymmetric Ed25519/ECDSA signature verification over `<ds:SignedInfo>`.
+/// Verifies an XMLDSig-signed SAML 2.0 Response against a trusted X.509 certificate PEM
+/// using `neotales.xmldsig.verify_enveloped_with_cert` (full Exclusive C14N + XSW guards).
+/// Extracts `Assertion ID`, `Issuer`, and `NameID` exclusively from `verified.verified_xml`.
 pub fn verify_saml_xml_with_x509(
     xml: str,
     trusted_cert_pem: str,
@@ -130,50 +90,15 @@ pub fn verify_saml_xml_with_x509(
     if count_substring(xml.clone(), "<saml:Assertion") != 1u64 {
         fail .Forbidden("SAML XSW defense: expected exactly one Assertion element")
     }
-    if count_substring(xml.clone(), "<ds:Signature ") + count_substring(xml.clone(), "<ds:Signature>") != 1u64 {
-        fail .Forbidden("SAML XMLDSig signature missing or duplicated")
-    }
     let cert = try { neotales.x509.Certificate.from_pem(trusted_cert_pem)? } catch { _ => fail .InvalidInput("invalid trusted X.509 cert PEM") }
-    let pk = try { cert.public_key()? } catch { _ => fail .Crypto("failed to extract public key from X.509 cert") }
+    let verified = try {
+        neotales.xmldsig.verify_enveloped_with_cert(xml, cert)?
+    } catch { e => fail .Forbidden("SAML XMLDSig verification failed: ${e.describe()}") }
 
-    // 1. Extract <ds:SignedInfo>...</ds:SignedInfo>
-    let si_start = try { xml.find("<ds:SignedInfo")? } catch { _ => fail .Forbidden("missing ds:SignedInfo") }
-    let si_end_tag = "</ds:SignedInfo>"
-    let si_end = try { xml.find(si_end_tag)? } catch { _ => fail .Forbidden("unterminated ds:SignedInfo") }
-    if si_end < si_start { fail .Forbidden("malformed ds:SignedInfo") }
-    let signed_info = "${xml[si_start..(si_end + si_end_tag.len())]}"
-
-    // 2. Verify SHA-256 DigestValue against exc-c14n canonicalized unsigned XML
-    let claimed_digest = match extract_xml_tag_text(signed_info.clone(), "<ds:DigestValue", "</ds:DigestValue>") {
-        .Some(v) => v,
-        .None => fail .Forbidden("missing ds:DigestValue"),
-    }
-    let canon = exc_c14n_strip_enveloped_signature(xml.clone())
-    let computed_digest = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(canon).view_of()), .Standard)
-    if !std.crypto.ct_eq(std.bytes.of_str(claimed_digest).view_of(), std.bytes.of_str(computed_digest).view_of()) {
-        fail .Forbidden("SAML XMLDSig digest mismatch (assertion tampered)")
-    }
-
-    // 3. Verify asymmetric signature over <ds:SignedInfo>
-    let sig_b64 = match extract_xml_tag_text(xml.clone(), "<ds:SignatureValue", "</ds:SignatureValue>") {
-        .Some(v) => v,
-        .None => fail .Forbidden("missing ds:SignatureValue"),
-    }
-    let sig_bytes = try { std.enc.base64_decode_vec_with(std.bytes.of_str(sig_b64), .Standard, .Strict)? } catch { _ => fail .Forbidden("invalid base64 SignatureValue") }
-    if !pk.verify(std.bytes.of_str(signed_info).view_of(), sig_bytes.view_of()) {
-        fail .Forbidden("SAML X.509 cryptographic signature verification failed")
-    }
-
-    // 4. Extract verified assertion metadata
-    let issuer = extract_xml_tag_text(xml.clone(), "<saml:Issuer", "</saml:Issuer>") ?? ""
-    let subject = extract_xml_tag_text(xml.clone(), "<saml:NameID", "</saml:NameID>") ?? ""
-    let aid_marker = "Assertion ID=\""
-    let aid = try {
-        let a_idx = xml.find(aid_marker)?
-        let after = "${xml[(a_idx + aid_marker.len())..xml.len()]}"
-        let q = after.find("\"")?
-        "${after[0u64..q]}"
-    } catch { _ => "" }
+    let vxml = verified.verified_xml
+    let issuer = extract_xml_tag_text(vxml.clone(), "<saml:Issuer", "</saml:Issuer>") ?? ""
+    let subject = extract_xml_tag_text(vxml, "<saml:NameID", "</saml:NameID>") ?? ""
+    let aid = verified.referenced_id
     if subject.is_empty() || aid.is_empty() {
         fail .InvalidInput("SAML assertion missing NameID or Assertion ID")
     }

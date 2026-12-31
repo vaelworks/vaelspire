@@ -107,6 +107,25 @@ Lock {
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
+      name: "neotales.auth.webauthn"
+      url: "https://github.com/neotales/blood.git"
+      version: "0.0.6"
+      ref: "refs/tags/v0.0.6"
+      commit: "eea8f50894ea486d856b293e5c43facd488fb408"
+      hash: "blake3:18fd66e7a05054ec279551d79fe2a4d2219690af01625560239c858e3341b61b"
+      path: "lib/auth/webauthn"
+      deps: ["neotales.cbor", "neotales.crypto", "neotales.x509"]
+      caps: [.Random]
+    }
+    LockedDep {
+      name: "neotales.cbor"
+      url: "https://github.com/neotales/blood.git"
+      version: "0.0.6"
+      commit: "eea8f50894ea486d856b293e5c43facd488fb408"
+      hash: "blake3:662a6943e36e73f7d364b1f4435e9f406e3e93af751c054df7f62af30354f5ff"
+      path: "lib/cbor"
+    }
+    LockedDep {
       name: "neotales.crypto"
       url: "https://github.com/neotales/blood.git"
       version: "0.0.6"
@@ -167,6 +186,17 @@ Lock {
       path: "lib/dotenv"
     }
     LockedDep {
+      name: "neotales.ldap"
+      url: "https://github.com/neotales/blood.git"
+      version: "0.0.6"
+      ref: "refs/tags/v0.0.6"
+      commit: "eea8f50894ea486d856b293e5c43facd488fb408"
+      hash: "blake3:339f68bfbc5f18292d9086fa5c07927e65ded8f6615347f4da30181d65fa79dd"
+      path: "lib/ldap"
+      deps: ["tls"]
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "neotales.mysql"
       url: "https://github.com/neotales/blood.git"
       version: "0.0.6"
@@ -225,6 +255,17 @@ Lock {
       hash: "blake3:4e7154674192f9064490f79708e889af4ee34f6edfe68775a3b783438cc6abab"
       path: "lib/x509"
       deps: ["neotales.asn1", "neotales.crypto"]
+      caps: [.Random]
+    }
+    LockedDep {
+      name: "neotales.xmldsig"
+      url: "https://github.com/neotales/blood.git"
+      version: "0.0.6"
+      ref: "refs/tags/v0.0.6"
+      commit: "eea8f50894ea486d856b293e5c43facd488fb408"
+      hash: "blake3:b0bb6cbcb9c3e0ed135d36ca088566eac1d3611880baced3d1b61a1c4652aa4b"
+      path: "lib/xmldsig"
+      deps: ["neotales.crypto", "neotales.x509"]
       caps: [.Random]
     }
     LockedDep {

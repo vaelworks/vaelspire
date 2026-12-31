@@ -181,11 +181,9 @@ pub fn delete_user_passkey(tenant_id: str, user_id: str, passkey_id: str) -> () 
     }
 }
 
-/// Cryptographically verifies a WebAuthn assertion (`authData || sha256(clientDataJSON)`):
-/// 1. Validates `clientDataJSON` (`type == "webauthn.get"`, `challenge`, and `origin`).
-/// 2. Validates `authenticatorData` length (>= 37B), `rpIdHash == sha256(rp_id)`, UP flag (`0x01`),
-///    and big-endian `signCount` anti-cloning monotonicity.
-/// 3. Verifies asymmetric signature (Ed25519 / ES256 / ES384) via `neotales.x509.PublicKey.verify`.
+/// Cryptographically verifies a WebAuthn assertion using `neotales.auth.webauthn.verify_assertion`:
+/// validates `clientDataJSON` (`type`, `challenge`, `origin`), `authenticatorData` (`rpIdHash`,
+/// UP/UV flags, `signCount` anti-cloning), and asymmetric signature via `neotales.x509.PublicKey`.
 pub fn verify_webauthn_assertion(
     rp_id: str,
     expected_challenge_b64: str,
@@ -196,64 +194,26 @@ pub fn verify_webauthn_assertion(
     spki_public_key_pem: str,
     prev_sign_count: u64,
 ) -> u64 fails { vaelspire.core.CoreError } {
-    if !client_data_json.contains("\"type\":\"webauthn.get\"") {
-        fail .Forbidden("WebAuthn clientDataJSON type must be webauthn.get")
-    }
-    if !client_data_json.contains("\"${expected_challenge_b64}\"") {
-        fail .Forbidden("WebAuthn clientDataJSON challenge mismatch")
-    }
-    if !expected_origin.is_empty() && !client_data_json.contains("\"${expected_origin}\"") {
-        fail .Forbidden("WebAuthn clientDataJSON origin mismatch")
-    }
-
     let auth_data = try { std.enc.base64_decode_vec_with(std.bytes.of_str(auth_data_b64), .Standard, .Strict)? } catch { _ => fail .InvalidInput("invalid base64 authenticatorData") }
-    if auth_data.len() < 37u64 {
-        fail .InvalidInput("WebAuthn authenticatorData too short (< 37 bytes)")
-    }
-
-    // Check rpIdHash (first 32 bytes) == sha256(rp_id)
-    let want_rp_hash = std.crypto.sha256(std.bytes.of_str(rp_id).view_of())
-    let got_rp_hash: Vec<u8> = []
-    let i: u64 = 0u64
-    while i < 32u64 {
-        got_rp_hash.push(auth_data[i])
-        i = i + 1u64
-    }
-    if !std.crypto.ct_eq(got_rp_hash.view_of(), want_rp_hash) {
-        fail .Forbidden("WebAuthn rpIdHash mismatch")
-    }
-
-    // Check User Present (UP) flag bit 0x01
-    let flags = auth_data[32u64]
-    if (flags & 1u8) == 0u8 {
-        fail .Forbidden("WebAuthn User Present (UP) flag not set")
-    }
-
-    // Parse big-endian 32-bit signCount
-    let new_sc: u64 = (auth_data[33u64].to_u64() << 24u64)
-        | (auth_data[34u64].to_u64() << 16u64)
-        | (auth_data[35u64].to_u64() << 8u64)
-        | auth_data[36u64].to_u64()
-    if prev_sign_count > 0u64 && new_sc <= prev_sign_count {
-        fail .Forbidden("WebAuthn signCount regression (possible cloned authenticator)")
-    }
-
-    // Build signed payload = authenticatorData || sha256(clientDataJSON)
-    let cd_hash = std.crypto.sha256(std.bytes.of_str(client_data_json).view_of())
-    let payload: Vec<u8> = []
-    for b in auth_data.view_of() {
-        payload.push(b)
-    }
-    let j: u64 = 0u64
-    while j < 32u64 {
-        payload.push(cd_hash[j])
-        j = j + 1u64
-    }
-
     let sig_bytes = try { std.enc.base64_decode_vec_with(std.bytes.of_str(signature_b64), .Standard, .Strict)? } catch { _ => fail .InvalidInput("invalid base64 WebAuthn signature") }
     let pk = try { neotales.x509.PublicKey.from_spki_pem(spki_public_key_pem)? } catch { _ => fail .InvalidInput("invalid SPKI public key PEM") }
-    if !pk.verify(payload.view_of(), sig_bytes.view_of()) {
-        fail .Forbidden("WebAuthn cryptographic signature verification failed")
+    let challenge_bytes = try {
+        std.enc.base64_decode_vec_with(std.bytes.of_str(expected_challenge_b64.clone()), .UrlNoPad, .Strict)?
+    } catch { _ => std.bytes.of_str(expected_challenge_b64) }
+    let opts = neotales.auth.webauthn.AssertionVerifyOptions {
+        rp_id: rp_id.clone(),
+        expected_origin: expected_origin.clone(),
+        expected_challenge: challenge_bytes,
+        stored_sign_count: prev_sign_count.to_u32(),
     }
-    new_sc
+    let verified = try {
+        neotales.auth.webauthn.verify_assertion(
+            auth_data.view_of(),
+            std.bytes.of_str(client_data_json).view_of(),
+            sig_bytes.view_of(),
+            pk,
+            opts,
+        )?
+    } catch { e => fail .Forbidden("WebAuthn assertion failed: ${e.describe()}") }
+    verified.new_sign_count.to_u64()
 }

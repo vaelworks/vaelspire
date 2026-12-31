@@ -9,6 +9,9 @@ Package {
         Dep { name: "neotales.db.sqlite", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/db/sqlite" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "neotales.uuid", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/uuid" }, caps: [.Random, .Clock] }
         Dep { name: "neotales.x509", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/x509" }, caps: [.Random] }
+        Dep { name: "neotales.xmldsig", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/xmldsig" }, caps: [.Random] }
+        Dep { name: "neotales.auth.webauthn", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/auth/webauthn" }, caps: [.Random] }
+        Dep { name: "neotales.ldap", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/ldap" }, caps: [.Fs] }
         Dep { name: "crypto", source: .Blood }
     ]
     caps: [.Random, .Clock, .Fs, .Env, .Net, .Process, .Scheduler, .Stdio]

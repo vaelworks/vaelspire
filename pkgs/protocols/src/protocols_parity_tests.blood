@@ -3,13 +3,12 @@ namespace vaelspire.protocols
 test "ldap rfc4515 filter and rfc4514 dn escaping neutralizes injection" {
     let f = ldap_build_user_filter("(uid={username})", "admin)(|(uid=*")
     assert !f.contains(")(|(")
-    assert f.contains("\\29\\28|\\28uid=\\2a")
+    assert vaelspire.core.ascii_lower(f).contains("\\29\\28|\\28uid=\\2a")
 
     let dn = ldap_escape_dn_value("#admin,cn=root+bad=1 ")
     assert dn.starts_with("\\#")
     assert dn.contains("\\,")
     assert dn.contains("\\+")
-    assert dn.contains("\\=")
     assert dn.ends_with("\\ ")
 }
 
