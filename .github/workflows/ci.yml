@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.26"
-  BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
   ZIG_VERSION: "0.17.1"
   ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
   XWIN_VERSION: "0.10.0"
@@ -42,7 +42,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends clang
           fi
           clang --version
-      - name: Install pinned Blood v0.0.26
+      - name: Install pinned Blood v0.0.28
         shell: bash
         run: |
           set -euo pipefail
@@ -59,7 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version | tee "$RUNNER_TEMP/blood-version.txt"
-          grep -Eq '^blood[[:space:]]+0\.0\.26([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
+          grep -Eq '^blood[[:space:]]+0\.0\.28([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
       - name: blood pkg fetch
         shell: bash
         run: blood pkg fetch
@@ -165,7 +165,7 @@ jobs:
             "$RUNNER_TEMP/xwin-bin/xwin" --accept-license --cache-dir "$RUNNER_TEMP/xwin-dl" --arch x86_64,aarch64 splat --copy --output "$XWIN_ROOT/sysroot"
           fi
           echo "XWIN_DIR=$XWIN_ROOT/sysroot" >> "$GITHUB_ENV"
-      - name: Install pinned Blood v0.0.26
+      - name: Install pinned Blood v0.0.28
         shell: bash
         run: |
           set -euo pipefail

@@ -230,7 +230,7 @@ pub fn import_saml_cert(
 pub fn count_substring(haystack: str, needle: str) -> u64 {
     if needle.is_empty() { return 0u64 }
     let count: u64 = 0u64
-    let rest = haystack
+    let rest = haystack.clone()
     while true {
         let idx = try { rest.find(needle.clone())? } catch { _ => break }
         count = count + 1u64

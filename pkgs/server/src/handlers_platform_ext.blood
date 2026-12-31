@@ -5,7 +5,7 @@ pub fn handle_platform_ext_route(
     cfg: vaelspire.core.VaelspireConfig,
     now: u64,
     body: str,
-) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Client, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Client, crypto.Crypto, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let rid = ctx.route_id()
 
     // --- Mail provider update & test ---

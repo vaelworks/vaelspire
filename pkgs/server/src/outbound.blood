@@ -113,7 +113,7 @@ pub fn dispatch_backchannel_logout(
     tenant_id: str,
     subject: str,
     now: u64,
-) -> u64 needs { neotales.db.Db, http.Client, std.sys.Random, std.sys.Clock } {
+) -> u64 needs { neotales.db.Db, http.Client, crypto.Crypto, std.sys.Random, std.sys.Clock } {
     let clients = try { vaelspire.protocols.list_oidc_clients(tenant_id.clone())? } catch { _ => return 0u64 }
     let sk = try { vaelspire.protocols.derive_oidc_signing_key(cfg.digest_key.view_of(), cfg.oidc_signing_alg)? } catch { _ => return 0u64 }
     let notified: u64 = 0u64

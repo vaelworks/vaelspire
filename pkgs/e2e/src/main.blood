@@ -33,6 +33,7 @@ priv fn run_e2e() -> () needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, st
         neotales.auth.DbAuthStore,
         neotales.auth.AuditHook.None,
         http.Client.Stub(http.ClientStubConfig.empty()),
+        crypto.Unaudited,
         vaelspire.server.VaelspireApp(cfg.clone(), 1_700_000_000u64),
         neotales.web.AsExchange(move wcfg),
         neotales.web.SessionStore.Memory,

@@ -1,6 +1,6 @@
 namespace vaelspire.server
 
-pub fn handle_oidc_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Client, std.sys.Random, std.sys.Clock } {
+pub fn handle_oidc_route(mut ctx: neotales.web.Ctx, cfg: vaelspire.core.VaelspireConfig, now: u64) -> http.Response needs { neotales.db.Db, neotales.auth.AuthStore, neotales.auth.AuditHook, http.Client, crypto.Crypto, std.sys.Random, std.sys.Clock } {
     let body = body_text(ctx.clone())
     let rid = ctx.route_id()
 
